@@ -206,6 +206,14 @@ HA_ACTIVE_STATES = ('active', 'active-primary')
 # Run logs: <log_folder>/<YYYY-MM-DD_HHMMSS>.log, and each action's results table as
 # <log name>_<HHMMSS>_<action>.csv. Only files named like these are ever pruned.
 LOG_NAME = re.compile(r'^\d{4}-\d{2}-\d{2}_\d{6}(?:_\d{6}_[a-z0-9-]+\.csv|\.log)$')
+# Output CSVs (results, macro replies, health checks, log searches) are written for a spreadsheet, and
+# Excel holds at most 1,048,576 rows on a sheet (the header included) and 32,767 characters in a cell. A
+# file carries on in <name>-part2.csv, -part3... after csv_max_rows rows (a hyphen, so a part still
+# matches LOG_NAME and log retention prunes it), and a value too long for a cell in the rows below it.
+EXCEL_MAX_ROWS = 1048576
+EXCEL_CELL_CHARS = 32767
+CSV_MAX_ROWS = 1000000
+PLAIN_NUMBER = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$')
 
 # Local data file: one row per firewall, keyed by serial number. Every value the tool can learn
 # about a firewall has a column; a row needs only an IP or a hostname to connect. 'notes' is yours:
@@ -660,6 +668,11 @@ SETTING_CATEGORIES = {
                 "Where each run's log is written. A relative path is relative to the tool's folder.", restart=True),
         Setting('log_retention_days', 'number', 30,
                 "Logs older than this many days are deleted at start-up. 0 keeps them all.", 0, restart=True),
+        Setting('csv_max_rows', 'number', CSV_MAX_ROWS,
+                "Rows in each CSV the tool saves (results, macros, health checks, log searches) before it carries "
+                "on in a new file: <name>-part2.csv, -part3..., each with the header row. Excel opens up to "
+                "1,048,575 rows plus the header. A value too long for one cell carries on in the rows below it.",
+                1000, EXCEL_MAX_ROWS - 1),
         Setting('macro_folder', 'path', 'macros',
                 "Where macros are kept (Palo Firewall Management > Macros). A relative path is relative to the "
                 "tool's folder. A macro file someone gives you can be dropped in here; it can't run until "
@@ -2978,12 +2991,85 @@ def recover_job(fw):
     return jobs[0][0] if jobs and jobs[0][0] else None
 
 
+def csv_cell(value):
+    """A value as an output CSV holds it. Text a spreadsheet would run as a formula - it starts with =, +,
+    -, @, a tab or a carriage return, and device names, log fields and replies can - gets a leading
+    apostrophe, so it shows as text. A plain number, or a lone - (the tool's 'nothing'), is left alone."""
+    text = '' if value is None else str(value)
+    if text[:1] in ('=', '@', '\t', '\r') or (text[:1] in ('+', '-') and text not in ('+', '-')
+                                               and not PLAIN_NUMBER.match(text)):
+        return "'" + text
+    return text
+
+
+def csv_split_long(row):
+    """[row], or - when a value is longer than a spreadsheet cell holds - the rows it carries on in: the
+    other values repeated, and each piece of a long value marked [part n/m]."""
+    size = EXCEL_CELL_CHARS - 20   # room for the marker
+    pieces = {key: [value[i:i + size] for i in range(0, len(value), size)]
+              for key, value in row.items() if len(value) > EXCEL_CELL_CHARS}
+    if not pieces:
+        return [row]
+    rows = []
+    for number in range(max(len(chunks) for chunks in pieces.values())):
+        part = dict(row)
+        for key, chunks in pieces.items():
+            part[key] = f"[part {number + 1}/{len(chunks)}] {chunks[number]}" if number < len(chunks) else ''
+        rows.append(part)
+    return rows
+
+
+def csv_max_rows():
+    """csv_max_rows from config.yml (this run's), within what a spreadsheet opens."""
+    value = (CONNECTION.config or {}).get('csv_max_rows', CSV_MAX_ROWS)
+    return value if isinstance(value, int) and 1 <= value < EXCEL_MAX_ROWS else CSV_MAX_ROWS
+
+
+def write_csv(path, columns, rows, max_rows=None):
+    """Write rows (dicts) to path as a CSV for a spreadsheet, and return the files written. Each value goes
+    through csv_cell, a value too long for a cell carries on in the rows below (csv_split_long), and after
+    max_rows rows (csv_max_rows) the file carries on in <name>-part2.csv, -part3..., each with the header.
+    OSError if a file can't be written."""
+    import csv
+    limit = max_rows or csv_max_rows()
+    paths, f, writer, count = [], None, None, 0
+
+    def next_file():
+        nonlocal f, writer, count
+        if f:
+            f.close()
+        part = path if not paths else path.with_name(f"{path.stem}-part{len(paths) + 1}{path.suffix}")
+        f = open(part, 'w', newline='', encoding='utf-8')
+        writer = csv.DictWriter(f, columns, restval='', extrasaction='ignore')
+        writer.writeheader()
+        paths.append(part)
+        count = 0
+    try:
+        next_file()
+        for row in rows:
+            for piece in csv_split_long({column: csv_cell(row.get(column, '')) for column in columns}):
+                if count >= limit:
+                    next_file()
+                writer.writerow(piece)
+                count += 1
+    finally:
+        if f:
+            f.close()
+    return paths
+
+
+def saved_text(paths):
+    """Where a CSV went: its path, or every part's when it carried on in more than one file."""
+    if len(paths) == 1:
+        return str(paths[0])
+    return f"{len(paths)} files ({csv_max_rows():,} rows each, csv_max_rows):\n" + '\n'.join(f"  {p}" for p in paths)
+
+
 def write_results(action, rows, firewalls=()):
     """Save a results table as CSV next to the run log (<log name>_<HHMMSS>_<action>.csv), with
     each firewall's hostname and HA state, for records or a support case."""
     if not LOG or not rows:
         return
-    import csv
     by_number = {str(fw.number): fw for fw in firewalls}
     for fw in getattr(firewalls, 'skipped', []):
         by_number[str(fw.number)] = fw
@@ -2998,18 +3084,17 @@ def write_results(action, rows, firewalls=()):
     for row in rows:
         columns += [c for c in row if c not in columns]
     now = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}"
+
+    def full(row):
+        fw = by_number.get(row.get('#'))
+        return {'Time': now, 'Hostname': (fw.hostname or fw.expected_hostname or '') if fw else '',
+                'HA': ha_label(fw) if fw else '', 'HA Peer': peer_text(fw) if fw else '', **row}
     try:
-        with open(path, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.DictWriter(f, columns, restval='')
-            writer.writeheader()
-            for row in rows:
-                fw = by_number.get(row.get('#'))
-                writer.writerow({'Time': now, 'Hostname': (fw.hostname or fw.expected_hostname or '') if fw else '',
-                                 'HA': ha_label(fw) if fw else '', 'HA Peer': peer_text(fw) if fw else '', **row})
+        paths = write_csv(path, columns, (full(row) for row in rows))
     except OSError as e:
         print(f"Could not save the results to {path}: {e.strerror}")
         return
-    print(f"Results saved to {path}")
+    print(f"Results saved to {saved_text(paths)}")
 
 
 def start_job(fw, cmd):
@@ -5469,8 +5554,7 @@ def log_rows(entries, log_type):
 
 
 def save_log_csv(entries, log_type, config):
-    """Every field of every entry to <download_folder>\\<date>_<time>_<log type>_logs.csv."""
-    import csv
+    """Every field of every entry to <download_folder>\\<date>_<time>_<log type>_logs.csv (write_csv)."""
     folder = config_folder(config['download_folder'])
     fields = ['device', 'device_address']
     for entry in entries:
@@ -5478,16 +5562,13 @@ def save_log_csv(entries, log_type, config):
     try:
         folder.mkdir(parents=True, exist_ok=True)
         path = free_path(folder, f"{datetime.datetime.now():%Y-%m-%d_%H%M%S}_{log_type}_logs.csv")
-        with open(path, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.DictWriter(f, fields, restval='', extrasaction='ignore')
-            writer.writeheader()
-            for entry in entries:
-                writer.writerow({**entry, 'device': entry['_device'], 'device_address': entry['_address']})
+        paths = write_csv(path, fields, ({**entry, 'device': entry['_device'], 'device_address': entry['_address']}
+                                         for entry in entries))
     except OSError as e:
         print(f"Could not save the CSV in {folder}: {e.strerror}")
         return
-    print(f"Saved {len(entries)} entries to {path}")
-    log_only(f"Log search results saved to {path}")
+    print(f"Saved {len(entries)} entries to {saved_text(paths)}")
+    log_only(f"Log search results saved to {', '.join(str(p) for p in paths)}")
 
 
 def search_logs(firewalls, config):
@@ -8861,6 +8942,8 @@ def main():
                 # Started by double-click, the window would close before the message could be read
                 ask("\nPress Enter to close this window.")
             return 1
+        # The run's settings, for what reads them outside a menu (Disconnect, the CSV writer)
+        CONNECTION.config = config
         LOG = start_log(config)
         purge_stale_temp()
         if config['verify_ssl'] is False:

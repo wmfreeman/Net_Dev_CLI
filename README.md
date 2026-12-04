@@ -717,7 +717,7 @@ Time                 Device  Source    Src Zone  Src Port  Destination  Dst Zone
 
 - **One timeline.** Entries from every firewall are merged newest first by each entry's own timestamp (`time_generated`), so you can follow traffic through several devices. Firewalls whose clocks differ will interleave out of step.
 - **Summary columns.** Source and destination (address, zone, port), application, action, rule and the device the entry came from. Log types without those show their own fields instead: severity, event and description for System; admin, command and path for Config; and so on. Long values are cut to 60 characters.
-- **CSV.** It then offers to save every entry, with every field the firewall returned, to `<download_folder>\<date>_<time>_<log type>_logs.csv`.
+- **CSV.** It then offers to save every entry, with every field the firewall returned, to `<download_folder>\<date>_<time>_<log type>_logs.csv`. A large search carries on in more files ([large CSVs](#run-logs)).
 - **Run log.** The entries aren't written to the run log, only a one-line summary (log type, query, count, failures) and the CSV's path.
 - **Permissions.** The admin role needs **XML API > Log** permission. A firewall that refuses says so.
 
@@ -1106,6 +1106,12 @@ The password prompt appears as `Password: (not logged)`. The tool prints the log
 
 Each action that changes firewalls (installs, downloads, deletes, cache clears), and each health check, also saves its results table as `<log name>_<HHMMSS>_<action>.csv`, e.g. `2026-11-05_121501_201525_pan-os-download.csv`. It has one row per firewall: time, number, firewall, hostname, HA state, result and the full detail, including skipped firewalls and why.
 
+**Large CSVs.** Every CSV the tool saves (results, macro replies, health checks and log searches) is written to open in Excel:
+
+- **Rows:** after `csv_max_rows` rows (default 1,000,000; Excel opens at most 1,048,575 plus the header) it carries on in a new file: `<name>-part2.csv`, `-part3` and so on, each with the header row. The tool lists every file. Log retention removes the parts with the rest.
+- **Long values:** a value longer than an Excel cell holds (32,767 characters) carries on in the rows below it, each piece marked `[part 1/3]` and so on, with the row's other values repeated. Nothing is cut off.
+- **Formulas:** a value that a spreadsheet would run as a formula (starting `=`, `+`, `-`, `@`, a tab or a carriage return; device names, log fields and replies can) gets a leading `'`, so it shows as text. Plain numbers are left alone.
+
 At start-up, logs and results files older than `log_retention_days` are deleted. Only files named like the tool's own logs are touched, so anything else you keep in that folder is left alone. If the log folder can't be written to, the tool says so and carries on without a log.
 
 ## Configuration options
@@ -1127,6 +1133,7 @@ At start-up, logs and results files older than `log_retention_days` are deleted.
 | `download_folder` | `%USERPROFILE%\Downloads` | Where snapshots, system state backups and log search CSVs are saved |
 | `log_folder` | `logs` | Where run logs are written |
 | `log_retention_days` | `30` | Logs older than this are deleted at start-up; `0` keeps them all |
+| `csv_max_rows` | `1000000` | Rows in each CSV the tool saves before it carries on in `<name>-part2.csv` and so on; 1,000 to 1,048,575 (see [large CSVs](#run-logs)) |
 | `macro_folder` | `macros` | Where [macros](#9---macros) are kept (not in the repo); a macro file dropped in here can't run until you've validated it |
 | `max_parallel_downloads` | `10` | Most firewalls downloading a PAN-OS image at once; `0` = no limit |
 | `disk_warn_percent` | `90` | Disk use a PAN-OS download may bring `/opt/pancfg` or `/opt/panrepo` up to before you're asked whether to include the firewall; `0` skips the disk check |
