@@ -1112,7 +1112,7 @@ Each action that changes firewalls (installs, downloads, deletes, cache clears),
 - **Long values:** a value longer than an Excel cell holds (32,767 characters) carries on in the rows below it, each piece marked `[part 1/3]` and so on, with the row's other values repeated. Nothing is cut off.
 - **Formulas:** a value that a spreadsheet would run as a formula (starting `=`, `+`, `-`, `@`, a tab or a carriage return; device names, log fields and replies can) gets a leading `'`, so it shows as text. Plain numbers are left alone.
 
-At start-up, logs and results files older than `log_retention_days` are deleted. Only files named like the tool's own logs are touched, so anything else you keep in that folder is left alone. If the log folder can't be written to, the tool says so and carries on without a log.
+At start-up, logs and results files older than `log_retention_days` are deleted. Only files named like the tool's own logs are touched, so anything else you keep in that folder is left alone. If the log folder can't be written to, the tool says so and carries on without a log; results files then go to `download_folder` as `<YYYY-MM-DD_HHMMSS>_<action>.csv`, so they're never lost.
 
 ## Configuration options
 

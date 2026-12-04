@@ -3067,19 +3067,26 @@ def saved_text(paths):
 
 def write_results(action, rows, firewalls=()):
     """Save a results table as CSV next to the run log (<log name>_<HHMMSS>_<action>.csv), with
-    each firewall's hostname and HA state, for records or a support case."""
-    if not LOG or not rows:
+    each firewall's hostname and HA state, for records or a support case. Without a run log (its
+    folder can't be written), it goes to the download folder as <date>_<time>_<action>.csv instead -
+    for Run Macro the CSV is the whole result, so it's never just dropped."""
+    if not rows:
         return
     by_number = {str(fw.number): fw for fw in firewalls}
     for fw in getattr(firewalls, 'skipped', []):
         by_number[str(fw.number)] = fw
     slug = re.sub(r'[^a-z0-9]+', '-', action.lower()).strip('-')
-    stamp = f"{datetime.datetime.now():%H%M%S}"
-    path = LOG.path.with_name(f"{LOG.path.stem}_{stamp}_{slug}.csv")
+    moment = datetime.datetime.now()
+    if LOG:
+        folder, prefix = LOG.path.parent, f"{LOG.path.stem}_{moment:%H%M%S}"
+    else:
+        folder = config_folder((CONNECTION.config or {}).get('download_folder') or SETTINGS['download_folder'].default)
+        prefix = f"{moment:%Y-%m-%d_%H%M%S}"
+    path = folder / f"{prefix}_{slug}.csv"
     number = 1
     while path.exists():
         number += 1
-        path = LOG.path.with_name(f"{LOG.path.stem}_{stamp}_{slug}-{number}.csv")
+        path = folder / f"{prefix}_{slug}-{number}.csv"
     columns = ['Time', '#', 'Firewall', 'Hostname', 'HA', 'HA Peer']
     for row in rows:
         columns += [c for c in row if c not in columns]
@@ -3090,11 +3097,13 @@ def write_results(action, rows, firewalls=()):
         return {'Time': now, 'Hostname': (fw.hostname or fw.expected_hostname or '') if fw else '',
                 'HA': ha_label(fw) if fw else '', 'HA Peer': peer_text(fw) if fw else '', **row}
     try:
+        folder.mkdir(parents=True, exist_ok=True)
         paths = write_csv(path, columns, (full(row) for row in rows))
     except OSError as e:
         print(f"Could not save the results to {path}: {e.strerror}")
         return
-    print(f"Results saved to {saved_text(paths)}")
+    print(f"Results saved to {saved_text(paths)}"
+          + ('' if LOG else "\n(There's no run log - its folder can't be written - so they went to the download folder.)"))
 
 
 def start_job(fw, cmd):
