@@ -98,3 +98,8 @@ download_folder: '%USERPROFILE%\Downloads'
 log_folder: logs
 # Logs older than this many days are deleted at start-up. 0 keeps them all.
 log_retention_days: 30
+# Rows in each CSV the tool saves (results, macros, health checks, log searches) before it carries on in
+# a new file: <name>-part2.csv, -part3..., each with the header row. Excel opens up to 1,048,575 rows
+# plus the header, so 1000 to 1048575. A value too long for one cell (Excel holds 32,767 characters)
+# carries on in the rows below it, each piece marked [part n/m].
+csv_max_rows: 1000000

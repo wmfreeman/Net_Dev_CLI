@@ -10,15 +10,16 @@ Set-Location $PSScriptRoot
 poetry install --no-interaction
 if ($LASTEXITCODE) { throw "poetry install failed" }
 
-# --add-data bundles the skeleton config and health check thresholds; on first use the EXE copies
-# them to config\config.yml and config\health_checks.yaml next to itself. build\ and dist\ are
-# recreated each time.
+# --add-data bundles the skeleton config, health check thresholds and macro allow list; on first use
+# the EXE copies them to config\config.yml, config\health_checks.yaml and config\macro_allowlist.yaml
+# next to itself. build\ and dist\ are recreated each time.
 poetry run pyinstaller palo_image_updater.py `
     --onefile `
     --console `
     --name Net_Dev_CLI `
     --add-data "config\skeleton_config.yml;config" `
     --add-data "config\skeleton_health_checks.yaml;config" `
+    --add-data "config\skeleton_macro_allowlist.yaml;config" `
     --clean `
     --noconfirm
 if ($LASTEXITCODE) { throw "PyInstaller failed" }
