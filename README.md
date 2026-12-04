@@ -949,6 +949,7 @@ The risk gate. No allow list entry can change these:
 - Values (a filter key, an interface, an address, a name) only use letters, digits, spaces and `. _ - / : @ , + = * [ ]`. Nothing that could end or chain a command gets through.
 - At most 40 keywords and values, and 256 characters per value.
 - A command only counts if its XML request directly follows the prompt line and parser line PAN-OS prints for a typed command. A request that only appears inside another command's output (a log message, a description) is listed as "not a typed command", and never run.
+- **The prompt has to be the session's own:** the same user@hostname as the session's first prompt, the one the firewall showed before any command ran. The HA state in it (`(active)`, `(passive)`...) may change, as it does on a failover. A command under any other prompt, which can only be text inside a command's output, is refused.
 
 The fixed rules and the allow list are checked again when a macro is saved and every time it runs, on top of the [validation stamp](#9---macros). So a macro file edited by hand can't get past them.
 

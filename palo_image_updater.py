@@ -6018,8 +6018,21 @@ def prompt_line(line):
     return (match[2], match[3].strip()) if match else None
 
 
+def prompt_owner(line):
+    """Whose prompt a CLI prompt line is - 'admin@fw01', the user and the hostname - or None. The HA
+    state PAN-OS shows after the hostname ('(active)', '(passive)'...) is left out: a failover changes it."""
+    match = PROMPT_LINE.match(apply_backspaces(line).strip())
+    return re.sub(r'\([^()]*\)$', '', match[1]) if match else None
+
+
+def session_owner(text):
+    """Whose session a capture or raw log is: the owner of its first prompt line - the firewall's own
+    prompt, which comes before any command's output can - or None if it has none."""
+    return next((owner for owner in map(prompt_owner, text.split('\n')) if owner), None)
+
+
 def typed_command(before):
-    """(typed, mode, parser line) for the XML request that follows before, or (None, None, None).
+    """(typed, mode, parser line, prompt owner) for the XML request that follows before, or four Nones.
 
     A typed command shows as: the prompt line with the command, its parser line, the eol-matched line
     and blank lines, then the request. Only that, read backwards from the request, counts - a request
@@ -6035,36 +6048,39 @@ def typed_command(before):
     if i >= 0 and lines[i].strip().startswith('((eol-matched'):
         i = skip_blank(i - 1)
     if i < 0 or not RECORDED_TRACE.fullmatch(lines[i].strip()):
-        return None, None, None
+        return None, None, None, None
     trace = lines[i].strip()
     i = skip_blank(i - 1)
     prompt = prompt_line(lines[i]) if i >= 0 else None
     if not prompt or not prompt[1]:
-        return None, None, None
-    return prompt[1], prompt[0], trace
+        return None, None, None, None
+    return prompt[1], prompt[0], trace, prompt_owner(lines[i])
 
 
 def recorded_commands(text):
-    """The commands in a capture: ([{'typed', 'mode', 'trace', 'request', 'response'}], [(typed, CLI
-    message)]). Each is found by the XML request debug cli printed for it; the parser line before it
-    and the reply after it belong to it. The second list holds the lines the CLI refused (Invalid
-    syntax, Unknown command...), which sent nothing."""
+    """The commands in a capture: ([{'typed', 'mode', 'trace', 'request', 'response', 'owner',
+    'session'}], [(typed, CLI message)]). Each is found by the XML request debug cli printed for it; the
+    parser line before it and the reply after it belong to it. owner is whose prompt it was typed at, and
+    session whose session this is (session_owner) - evaluate_recorded refuses a command whose prompt
+    isn't the session's. The second list holds the lines the CLI refused (Invalid syntax, Unknown
+    command...) at the session's own prompt, which sent nothing."""
     found = []
+    session = session_owner(text)
     matches = list(RECORDED_REQUEST.finditer(text))
     position = 0
     for i, match in enumerate(matches):
         before = text[position:match.start()]
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         response = RECORDED_RESPONSE.search(text, match.end(), end)
-        typed, mode, trace = typed_command(before)
+        typed, mode, trace, owner = typed_command(before)
         found.append({'typed': typed, 'mode': mode, 'trace': trace, 'request': match.group(0),
-                      'response': response.group(0) if response else None})
+                      'response': response.group(0) if response else None, 'owner': owner, 'session': session})
         position = response.end() if response else match.end()
     lines = text.split('\n')
     refused = []
     for i, line in enumerate(lines):
         prompt = prompt_line(line)
-        if prompt and prompt[1]:
+        if prompt and prompt[1] and prompt_owner(line) == session:
             message = next((later.strip() for later in lines[i + 1:i + 4] if CLI_REFUSED.search(later)), None)
             if message:
                 refused.append((prompt[1], message))
@@ -6887,6 +6903,9 @@ def evaluate_recorded(record, allow):
     if record['typed'] is None:
         return MACRO_REFUSED, ("not a typed command - no prompt line and CLI parser line just before it "
                                "(text in a command's output?)"), None
+    if record.get('owner') != record.get('session'):
+        return MACRO_REFUSED, (f"typed at {record.get('owner')}'s prompt, not this session's ({record.get('session')}) "
+                               f"- text in a command's output?"), None
     operations = element.find('operations')
     commands = list(operations) if operations is not None else []
     if len(commands) != 1:
