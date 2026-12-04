@@ -1,6 +1,6 @@
 # Net_Dev_CLI
 
-Checks the PAN-OS version and dynamic content (Apps & Threats, Antivirus, WildFire and more) installed on Palo Alto firewalls over the XML API, and what updates are available.
+A command line tool for network devices. Today it works with Palo Alto firewalls over the PAN-OS XML API: the PAN-OS version and dynamic content (Apps & Threats, Antivirus, WildFire and more) installed and the updates available, health checks, log searches, config snapshots, macros of read-only commands, and SSH.
 
 ## Prerequisites
 
@@ -45,7 +45,7 @@ By default (`verify_ssl: false`) certificates aren't checked against a CA, becau
 ## Usage
 
 ```powershell
-poetry run python palo_image_updater.py
+poetry run python -m net_dev_cli
 ```
 
 In every menu, `0` goes back one level. In the Main Menu, `0` exits, and first [disconnects](#disconnect) any firewalls still connected.
@@ -1076,7 +1076,7 @@ It lists the firewalls that need authenticating and lets you pick one or more (E
 
 #### Delete commands
 
-The delete commands, from the firewall's API browser, are in `DELETE_COMMANDS` at the top of `palo_image_updater.py`. The firewall's reply to each delete is printed.
+The delete commands, from the firewall's API browser, are in `DELETE_COMMANDS` at the top of `net_dev_cli/paloalto/deletes.py`. The firewall's reply to each delete is printed.
 
 | Action | XML |
 |--------|-----|
@@ -1201,8 +1201,41 @@ Net_Dev_CLI/
 │   └── Net_Dev_CLI.exe  # Built by build_exe.ps1 (not in repo)
 ├── logs/                       # Run logs (not in repo)
 ├── macros/                     # Your macros, one YAML file each (not in repo; macro_folder)
+├── net_dev_cli/                # The tool (python -m net_dev_cli)
+│   ├── __main__.py             # Start-up, for python -m and the EXE
+│   ├── app.py                  # Main Menu, Check for Tool Updates
+│   ├── config.py               # config.yml: the settings, their defaults, loading and saving
+│   ├── settings.py             # The Settings menus
+│   ├── console.py              # Prompts, menus, tables, line editing
+│   ├── runlog.py               # The run log
+│   ├── csvout.py               # Output CSVs: rotation, long values, formula guard
+│   ├── devices.py              # The local data file; Load, Write and View Devices
+│   ├── targets.py              # The Target prompt
+│   ├── hosts.py                # Host entries: IP or hostname, :port
+│   ├── ssh.py                  # Windows' OpenSSH client: JumpHost routes, filling in the password
+│   ├── jumphosts.py            # The JumpHosts menu
+│   ├── paths.py                # The tool's folder and config paths
+│   ├── state.py                # What a run shares: activity, credentials, connected firewalls
+│   ├── tempfiles.py            # Temporary capture files
+│   └── paloalto/               # Palo Alto firewalls, over the PAN-OS XML API
+│       ├── api.py              # A firewall: requests and replies
+│       ├── connection.py       # Connect, keep-alive, Disconnect
+│       ├── menu.py             # The Palo Firewall Management menu, Connect via SSH
+│       ├── auth.py             # Authentication
+│       ├── certificates.py     # Certificates trusted on first use
+│       ├── selection.py        # Choosing the firewalls an action runs on
+│       ├── ha.py               # HA state
+│       ├── versions.py         # Installed versions, content update checks
+│       ├── content.py          # Content updates
+│       ├── panos.py            # PAN-OS updates
+│       ├── jobs.py             # Download and install jobs, results CSVs
+│       ├── deletes.py          # Deletes and the content cache
+│       ├── snapshots.py        # Config snapshots, device state
+│       ├── logsearch.py        # Search Logs
+│       ├── health.py           # Run Health Check
+│       ├── health_thresholds.py  # Health check thresholds
+│       └── macros/             # Macros: parse, gate (risk gate, allow list), store, record, run, edit, menu
 ├── .gitlab-ci.yml              # GitLab SAST and secret detection (used when the repo is on GitLab)
 ├── build_exe.ps1               # Builds the standalone EXE with PyInstaller
-├── palo_image_updater.py       # The tool
 └── pyproject.toml
 ```
