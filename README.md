@@ -980,6 +980,8 @@ The commands run on all the firewalls at once, one after another on each. On scr
 
 A command with more than five values per reply, such as `show system info`, is summed up on screen; every value is in the CSV.
 
+**The run log** records the macro, its commands, the firewalls, each failure and where the CSV went, but not the values the firewalls answered, as with [Search Logs](#6---search-logs). The reply lines shown while you record, import or validate a macro stay off it too. The values are on screen and in the CSV.
+
 **The CSV** (`<log name>_<HHMMSS>_macro-<name>.csv`, next to the run log) has one row per firewall, command and value:
 
 | Column | Holds |

@@ -6965,9 +6965,11 @@ def review_recording(text, allow, fw):
     print_table(rows)
     if references:
         print("\nRecorded replies, as the firewall printed them:")
-        for number, lines in references:
-            for i, line in enumerate(lines or ['(no reply recorded)']):
-                print(f"  {number if i == 0 else '':>3}  {line}")
+        # Reply values: on the screen, not in the run log (as Search Logs)
+        with screen_only():
+            for number, lines in references:
+                for i, line in enumerate(lines or ['(no reply recorded)']):
+                    print(f"  {number if i == 0 else '':>3}  {line}")
     return keep
 
 
@@ -7263,7 +7265,13 @@ def print_macro_summary(runnable, selected, results):
                 label = f"{key}: {short_value(value)}" if key and key != '(text)' else short_value(value)
             else:
                 label = status + (f" - {short_value(value, 160)}" if value else '')
-            print(f"  {len(fws):>4} x  {label}  [{firewall_list(fws)}]")
+            line = f"  {len(fws):>4} x  {label}  [{firewall_list(fws)}]"
+            if status == MACRO_OK:
+                # A reply's values go on the screen and in the CSV, not in the run log (as Search Logs)
+                with screen_only():
+                    print(line)
+            else:
+                print(line)
 
 
 def run_macro(firewalls, config):
@@ -7709,9 +7717,11 @@ def validate_macro(firewalls, config):
     print_table(rows)
     if references:
         print("\nReplies, as the firewall printed them:")
-        for number, lines in references:
-            for i, line in enumerate(lines or ['(no reply recorded)']):
-                print(f"  {number if i == 0 else '':>3}  {line}")
+        # Reply values: on the screen, not in the run log (as Search Logs)
+        with screen_only():
+            for number, lines in references:
+                for i, line in enumerate(lines or ['(no reply recorded)']):
+                    print(f"  {number if i == 0 else '':>3}  {line}")
     if problems:
         log_validation(label, problems)
         print(f"\nNot validated: {len(problems)} problem(s). What failed is in {log_pointer()}.")
