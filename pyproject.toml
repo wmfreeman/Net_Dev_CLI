@@ -1,7 +1,7 @@
 [project]
 name = "net-dev-cli"
 version = "0.1.0"
-description = "Check and update PAN-OS and dynamic content on Palo Alto firewalls over the XML API"
+description = "A command line tool for network devices: Palo Alto firewalls over the PAN-OS XML API - versions and updates, health checks, log searches, config snapshots, macros and SSH"
 authors = [
     {name = "William Freeman"}
 ]

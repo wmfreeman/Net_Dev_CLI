@@ -10,10 +10,11 @@ Set-Location $PSScriptRoot
 poetry install --no-interaction
 if ($LASTEXITCODE) { throw "poetry install failed" }
 
-# --add-data bundles the skeleton config, health check thresholds and macro allow list; on first use
-# the EXE copies them to config\config.yml, config\health_checks.yaml and config\macro_allowlist.yaml
-# next to itself. build\ and dist\ are recreated each time.
-poetry run pyinstaller palo_image_updater.py `
+# The EXE starts where python -m net_dev_cli does (net_dev_cli\__main__.py); PyInstaller follows the
+# package's imports from there. --add-data bundles the skeleton config, health check thresholds and
+# macro allow list; on first use the EXE copies them to config\config.yml, config\health_checks.yaml
+# and config\macro_allowlist.yaml next to itself. build\ and dist\ are recreated each time.
+poetry run pyinstaller net_dev_cli\__main__.py `
     --onefile `
     --console `
     --name Net_Dev_CLI `
