@@ -48,6 +48,8 @@ By default (`verify_ssl: false`) certificates aren't checked against a CA, becau
 poetry run python -m net_dev_cli
 ```
 
+The tool used to start with `poetry run python palo_image_updater.py`. That still works for now: it says the tool has moved, and starts it.
+
 In every menu, `0` goes back one level. In the Main Menu, `0` exits, and first [disconnects](#disconnect) any firewalls still connected.
 
 ### Main Menu
@@ -1237,5 +1239,6 @@ Net_Dev_CLI/
 │       └── macros/             # Macros: parse, gate (risk gate, allow list), store, record, run, edit, menu
 ├── .gitlab-ci.yml              # GitLab SAST and secret detection (used when the repo is on GitLab)
 ├── build_exe.ps1               # Builds the standalone EXE with PyInstaller
+├── palo_image_updater.py       # The old start command, kept for now: starts net_dev_cli
 └── pyproject.toml
 ```
