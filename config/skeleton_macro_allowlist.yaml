@@ -1,0 +1,66 @@
+---
+# Macro allow list (Palo Firewall Management > Macros > Settings > Allow List edits it, keeping these
+# comments; the copy before each change is macro_allowlist.yaml.bak - Revert Allow List).
+#
+# A macro can only hold commands whose words start with one of these entries. 'show system state'
+# allows 'show system state filter cfg.mgmtsrvr.http2-status' and any other show system state command.
+# Entries are the CLI words in lowercase, as you'd type them; a value (a filter key, an interface) can be
+# part of an entry to allow just that one.
+#
+# A command that isn't listed still runs while you record (you typed it), but it isn't saved in the
+# macro - add it here first, then record it. Remove an entry and every macro using it stops running.
+#
+# These rules can't be changed here: only operational show commands, and test commands that only look
+# something up (security-policy-match, nat-policy-match, pbf-policy-match, decryption-policy-match,
+# qos-policy-match, routing fib-lookup, url, url-info-host, dns-proxy query); no configuration commands;
+# no pipes (| match ...) or 'follow'; values only of letters, digits, spaces and . _ - / : @ , + = * [ ];
+# and an entry has to name at least one word after show or test.
+#
+# Left out on purpose: 'show config' (the whole configuration, password hashes included), anything that
+# never ends or floods the reply ('show session all' on a busy firewall), and every test command - add
+# one of the read-only ones above if you need it, e.g.  - command: test security-policy-match
+allowed:
+- command: show system info
+  note: Model, serial, PAN-OS and content versions, uptime, management IP
+- command: show system state
+  note: One system state value or branch (show system state filter <key>)
+- command: show system resources
+  note: Management plane CPU, memory and processes (top)
+- command: show system environmentals
+  note: Temperatures, fans and power supplies (hardware only)
+- command: show system disk-space
+  note: Partitions and free space
+- command: show session info
+  note: Session table use and rates
+- command: show high-availability
+  note: HA state, peer, links and sync status
+- command: show interface
+  note: Interface state, zone, IP and counters
+- command: show routing
+  note: Legacy routing engine - routes, protocols, summary
+- command: show advanced-routing
+  note: Advanced routing engine - routes, protocols, summary
+- command: show counter global
+  note: Global counters (with filter and delta options)
+- command: show jobs
+  note: Jobs queued, running and finished
+- command: show ntp
+  note: NTP servers and sync status
+- command: show clock
+  note: Management and dataplane clocks
+- command: show panorama-status
+  note: Panorama connection
+- command: show logging-status
+  note: Log forwarding to Panorama, Log Collectors and the logging service
+- command: show running resource-monitor
+  note: Dataplane CPU and buffer use
+- command: show vpn
+  note: IPsec and IKE tunnels and gateways
+- command: show global-protect-gateway
+  note: GlobalProtect gateway users and tunnels
+- command: show user
+  note: User-ID mappings, groups and agents
+- command: show arp
+  note: ARP table
+- command: show admins
+  note: Administrators logged in

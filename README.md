@@ -32,7 +32,7 @@ powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
 The script runs `poetry install`, which includes PyInstaller as a dev dependency, then writes `dist\Net_Dev_CLI.exe` (about 12 MB). Build it on Windows, from a clone with the dev dependencies.
 
 - **Running it:** copy the EXE anywhere and double-click it, or run it from a terminal. It's a console program, so it opens its own window when double-clicked.
-- **Config:** on first run it creates `config\config.yml` next to the EXE, from the skeleton bundled inside it, and `config\health_checks.yaml` the first time the health check thresholds are needed. Keep the EXE in a folder you can write to.
+- **Config:** on first run it creates `config\config.yml` next to the EXE, from the skeleton bundled inside it, `config\health_checks.yaml` the first time the health check thresholds are needed, and `config\macro_allowlist.yaml` the first time macros need it. Keep the EXE in a folder you can write to.
 - **Errors:** if the EXE stops with an unexpected error, or can't read `config.yml` (a typo after editing it by hand, say), it prints why and waits for Enter, so the window doesn't close before you can read it.
 - **Updates:** the EXE can't update itself, so Check for Tool Updates says so. Build a new EXE from an updated clone instead.
 - **Start-up:** each run unpacks itself to a temporary folder first, so it takes a few seconds to start.
@@ -328,7 +328,7 @@ Skipped - not authenticated (1):
   #5 10.0.0.6: FAIL - Rejected (Invalid Credential) - wrong password, or the MFA push was denied or expired
 ```
 
-They also appear at the bottom of the action's results table as `SKIPPED` with the detail `not authenticated (FAIL)` (or `EXPIRED`, `SKIPPED`), and listing tables end with a `Skipped - not authenticated:` line. This happens even when only one firewall can be picked, so a large batch never quietly drops one. Use [Retry Authentication](#9---retry-authentication) to bring them back in.
+They also appear at the bottom of the action's results table as `SKIPPED` with the detail `not authenticated (FAIL)` (or `EXPIRED`, `SKIPPED`), and listing tables end with a `Skipped - not authenticated:` line. This happens even when only one firewall can be picked, so a large batch never quietly drops one. Use [Retry Authentication](#10---retry-authentication) to bring them back in.
 
 ### Authentication
 
@@ -356,9 +356,9 @@ Authentication: 4 passed, 0 failed
 HA: 1 pair(s) in the list; peer not in the list for #4
 ```
 
-**HA Peer** shows the peer's number and hostname when it's in the list, with `(not authenticated)` if its login failed. A peer that isn't in the list is shown by the management IP its partner reports, with its hostname if the device database knows that serial number. **Notes** holds the reason a firewall failed, or what to check on one that passed. The model and PAN-OS version shown are as read at login. After [Retry Authentication](#9---retry-authentication), the table is shown again for the whole list, so retried peers pair up.
+**HA Peer** shows the peer's number and hostname when it's in the list, with `(not authenticated)` if its login failed. A peer that isn't in the list is shown by the management IP its partner reports, with its hostname if the device database knows that serial number. **Notes** holds the reason a firewall failed, or what to check on one that passed. The model and PAN-OS version shown are as read at login. After [Retry Authentication](#10---retry-authentication), the table is shown again for the whole list, so retried peers pair up.
 
-Every MFA push happens in this stage, so listing, checking and later actions never stop to wait for one. On some setups, PAN-OS logs a remote (RADIUS) admin in again the first time a new key is used, which sends a second push. If it does and you ignore it, the firewall fails with "rejected on first use", and you can retry it with [Retry Authentication](#9---retry-authentication).
+Every MFA push happens in this stage, so listing, checking and later actions never stop to wait for one. On some setups, PAN-OS logs a remote (RADIUS) admin in again the first time a new key is used, which sends a second push. If it does and you ignore it, the firewall fails with "rejected on first use", and you can retry it with [Retry Authentication](#10---retry-authentication).
 
 #### Certificates
 
@@ -429,11 +429,12 @@ Main Menu > Manage Devices.
 6 - Search Logs
 7 - Run Health Check
 8 - Connect via SSH
-9 - Retry Authentication (1 firewall(s) not authenticated)
+9 - Macros
+10 - Retry Authentication (1 firewall(s) not authenticated)
 0 - Main Menu
 ```
 
-`0` returns to the [Main Menu](#main-menu) and stays connected; Manage Devices comes back here. Option 9 only appears while a firewall isn't authenticated.
+`0` returns to the [Main Menu](#main-menu) and stays connected; Manage Devices comes back here. Option 10 only appears while a firewall isn't authenticated.
 
 #### 1 - Installed content versions
 
@@ -832,7 +833,221 @@ JumpHost - number [none]: 1
 - **Filling in needs the EXE and OpenSSH 8.5 or later** (Windows 11 has 9.5). 8.5 is the first to start every keyboard-interactive prompt with `(user@host)`, which is how a JumpHost's prompt is told apart from the firewall's. Run from source, with an older client, or if the client's version can't be read, ssh asks for the password and everything else works the same.
 - While the session is open, the [application idle timeout](#session-timeouts-and-the-keep-alive) waits, the keep-alive carries on, and Ctrl+C goes to the firewall's CLI, not the tool. The run log records that the session started and ended, but not what happened in it.
 
-#### 9 - Retry Authentication
+#### 9 - Macros
+
+Runs CLI commands you already know on many firewalls at once, over the XML API, with the replies in one standard CSV. There's no SSH session per firewall and no screen output to parse. You record the commands once, on one firewall over SSH. With `debug cli on`, PAN-OS prints, for every command, its own parser reading of the line and the exact XML it sends. That XML is what a macro replays.
+
+```text
+=== Macros ===
+1 - View Macros
+2 - Edit Macro
+3 - Run Macro
+4 - Record Macro (SSH)
+5 - Import Session Log
+6 - Validate Macro
+7 - Settings
+0 - Back
+```
+
+Macros are for one-off checks. A check you need again and again belongs in the tool as its own menu option; ask for it as a feature.
+
+**The macro folder.** Each macro is one YAML file in the macro folder: `macros` next to the tool by default (`macro_folder` in `config.yml`; Macros > Settings changes it). It isn't in the repo. A macro file someone hands you can be dropped in, but it can't run until you've validated it.
+
+Names are unique. A macro file holds the name, a description, when and on what model and PAN-OS version it was recorded, when it last changed, when and on what it was validated, its commands (each as its CLI line and its XML), and its validation stamp. No reply, hostname, serial number, session cookie or credential is ever saved in it.
+
+```yaml
+name: HTTP2 status
+description: Management server HTTP/2 status (cfg.mgmtsrvr.http2-status)
+recorded: 2026-12-02 20:28 from PA-5410 (PAN-OS 11.2.10-h16)
+modified: 2026-12-02 20:28
+validated: 2026-12-02 20:28 on PA-5410 (PAN-OS 11.2.10-h16)
+commands:
+- cli: show system state filter cfg.mgmtsrvr.http2-status
+  xml: <show><system><state><filter>cfg.mgmtsrvr.http2-status</filter></state></system></show>
+stamp: 3f9c…
+```
+
+**Checks and validation are different things.**
+
+- **The tool checks syntax.** The file has to be shaped as the tool writes it. Every command has to pass the [fixed rules](#fixed-rules) and be on the [allow list](#allow-list). A macro with any command that fails can't be validated, saved or run.
+- **You validate.** A macro is validated only when a person has run every command in it, one at a time, on a live firewall, and seen the replies. A recording does that as you type. For anything else (an import, a changed value, a file someone gave you) [Validate Macro](#6---validate-macro) replays it with you.
+
+**The validation stamp.** A validated macro carries a stamp: a hash (HMAC-SHA256) of everything else in the file, made with a key that only this copy of the tool, for you, on this PC, has. The key is `%LOCALAPPDATA%\Net_Dev_CLI\macro_stamp.key`, made on first use, and never in the tool's folder or the repo, so a copied folder doesn't carry it.
+
+- **A stamp matches only if nothing in the file has changed** since it was validated here. A macro someone gave you, one validated on another PC, or one edited by hand isn't validated, and View shows `Validated: NO`.
+- **Run Macro refuses a macro that isn't validated.** It never validates one for you.
+- **What failed is logged.** Each failure, in Validate or Run, is written to the run log on its own line (`Macro validation FAILED - <macro>: command <n> (<cli>): <why>`), and the screen tells you where to look.
+- **If the key file is deleted,** a new one is made, and every macro has to be validated again. A key file that's there but can't be read is never replaced; no macro can be validated or run until it's fixed or deleted.
+
+##### 6 - Validate Macro
+
+One macro at a time, on one firewall, with you running every command:
+
+1. **Pick the macro.** The tool's checks run first. A command that fails them stops it here: remove the command under Edit Macro, or add it to the allow list, then try again. What failed is in the run log.
+2. **Pick a firewall.** SSH opens as in Record Macro, with the same login, password fill and JumpHosts, and the same session setup (`set cli pager off`, `set cli terminal width 500`, `debug cli on`). Then it shows **Macro validation has begun**.
+3. **For each command in turn,** the tool types it on the CLI line without pressing Enter:
+   - **Enter** runs it, and you see the reply.
+   - **Esc** (or Ctrl+C) cancels the whole validation, and nothing changes.
+   - **Nothing else you type is sent.** Once the prompt shows, the session can't be used for anything but the macro. Keys pressed while a reply is still arriving are thrown away, so the next command runs only after you've seen it typed.
+4. **The replay stops at the first surprise:** a configuration (`#`) prompt, the firewall asking a question (it's never answered), or the prompt not coming back within `check_timeout` seconds.
+5. **After the last command,** the tool sends `debug cli off` and `exit` itself.
+6. **Each command is compared with the macro,** from the capture file, not the screen:
+   - it was echoed exactly as typed, at an operational prompt;
+   - its parser line and XML pass every check;
+   - the XML the firewall produced is exactly the macro's;
+   - the firewall's reply was successful.
+7. **Stamp.** If every command matched, you're asked to confirm: you've seen each reply, so this is your sign-off. The macro is then stamped validated, recording when and on what model and PAN-OS version.
+
+If anything fails, the macro isn't stamped. What failed is shown and written to the run log. If it was validated before, that validation is taken away, because it no longer holds on this firewall.
+
+##### 4 - Record Macro (SSH)
+
+1. **Pick one firewall.** It has to hold an API key, because each recorded command is checked on it over the API. SSH opens as in [Connect via SSH](#8---connect-via-ssh): same login, password fill and JumpHosts.
+2. **The tool sets the session up.** Once the firewall's prompt shows, it runs `set cli pager off`, `set cli terminal width 500` and `debug cli on`, then shows **Macro recording has begun**. These are settings of this CLI session only, not configuration.
+   - **Before the prompt shows:** keys still go to the firewall, so you can answer a first-login question such as a forced password change.
+   - **Ctrl+C while the session is still opening** (login, MFA) cancels the recording.
+   - **Once the session is open,** Ctrl+C goes to the firewall's CLI.
+3. **Run the commands as usual.** What you see on screen is the normal session.
+4. **Type `exit`.** At an operational prompt, the tool runs `debug cli off` before the exit goes through.
+5. **Review.** Every command is listed with its result, and the reply as the firewall printed it is shown for reference.
+6. **Save.** Give the macro a name and a description. It's saved in the macro folder, validated: you ran each command live. Esc at the name discards the recording, after asking.
+
+| Result | Why |
+|--------|-----|
+| `Saved - checked over the API` | It passed every check, and ran once on the firewall over the API |
+| `Not saved - not in the allow list` | It passed the fixed rules but isn't on the [allow list](#allow-list). It ran during the recording because you typed it, but a macro can only hold allowed commands: add it to the allow list, then record it again. |
+| `Not saved - ...` | A fixed rule refused it (below), the CLI refused it (`Unknown command`, `Invalid syntax`), or it failed over the API |
+
+**Read from the source, not the screen.** Every byte the firewall sends goes two ways:
+
+- **To the screen**, unchanged, for you to read.
+- **To a capture file in TEMP**, exactly as received, for the tool to parse.
+
+The tool parses only the capture file, never the screen, so the screen's line wrapping can't corrupt a command.
+
+- **The capture file is temporary.** It lives in `%TEMP%\Net_Dev_CLI` and is deleted once the review is done, if the recording is cancelled, when the tool exits, and when its window closes.
+- **A capture left behind** by a run that was killed is deleted the next time the tool starts.
+- **The run log** records only that the recording started and ended, not what happened in it.
+
+**Each command is checked three ways:**
+
+1. Its parser line has to describe exactly the XML that was sent: the same keywords and values, in the same order.
+2. Its CLI line is rebuilt from that XML, so the saved CLI and XML always match.
+3. The typed line, as echoed by the firewall, is checked for pipes and configuration mode.
+
+Anything the parser doesn't recognise is refused rather than guessed.
+
+###### Fixed rules
+
+The risk gate. No allow list entry can change these:
+
+- Only operational `show` commands, and the `test` commands that only look something up: `security-policy-match`, `nat-policy-match`, `pbf-policy-match`, `decryption-policy-match`, `qos-policy-match`, `routing fib-lookup`, `url`, `url-info-host` and `dns-proxy query`.
+- Refused: configuration-mode commands (`set`, `edit`, `delete`, `commit`...), `request`, `clear`, `debug`, `test` commands that act (`test vpn` brings a tunnel up, `test arp` sends ARP, `test authentication` logs in), and anything else.
+- Exactly one command, as plain keywords and values, in exactly the form a recording writes. A macro file whose XML has been edited to add attributes, a DOCTYPE, an entity, a comment or extra whitespace is refused, so what's sent is always exactly what was checked.
+- No pipes or output modifiers (`| match`, `| except`, `| count`). The API can't apply them, so the result wouldn't be what you saw.
+- No `follow`.
+- Values (a filter key, an interface, an address, a name) only use letters, digits, spaces and `. _ - / : @ , + = * [ ]`. Nothing that could end or chain a command gets through.
+- At most 40 keywords and values, and 256 characters per value.
+- A command only counts if its XML request directly follows the prompt line and parser line PAN-OS prints for a typed command. A request that only appears inside another command's output (a log message, a description) is listed as "not a typed command", and never run.
+
+The fixed rules and the allow list are checked again when a macro is saved and every time it runs, on top of the [validation stamp](#9---macros). So a macro file edited by hand can't get past them.
+
+##### 5 - Import Session Log
+
+Imports a **raw** session log: SecureCRT's raw log, or any client that logs the bytes as the firewall sent them, recorded with `debug cli on`.
+
+- **A log of the screen is refused,** with lines wrapped and padded to the window width. Its XML shows the wrapping, so it can't be trusted.
+- **The commands get the tool's checks only:** the fixed rules and the allow list. A command that fails them isn't saved. Nothing is sent to any firewall.
+- **The macro is saved not validated.** It can't run until you've run it yourself with [Validate Macro](#6---validate-macro).
+- **Your log file is only read,** never changed or deleted.
+
+##### 3 - Run Macro
+
+Pick one macro, then the firewalls. Before anything is sent:
+
+- **It has to be validated.** A macro without a valid stamp from this PC is refused: `Not run: <name> isn't validated`. Validate it with [Validate Macro](#6---validate-macro) first.
+- **Every command gets the tool's checks again:** the fixed rules and the allow list. If any command fails, for example because its allow list entry was removed, none of the macro runs. What failed is written to the run log, and the screen points you to it.
+
+The commands run on all the firewalls at once, one after another on each. On screen, each command's answers are grouped:
+
+```text
+1. show system state filter cfg.mgmtsrvr.http2-status
+    41 x  cfg.mgmtsrvr.http2-status: False  [#1 fw1, #2 fw2, ... and 33 more]
+     2 x  cfg.mgmtsrvr.http2-status: True   [#7 fw7, #9 fw9]
+     3 x  EMPTY  [#12 fw12, #15 fw15, #20 fw20]
+     1 x  FAILED - Unauthorized request - the admin role needs XML API > Operational Requests permission  [#4 fw4]
+```
+
+A command with more than five values per reply, such as `show system info`, is summed up on screen; every value is in the CSV.
+
+**The CSV** (`<log name>_<HHMMSS>_macro-<name>.csv`, next to the run log) has one row per firewall, command and value:
+
+| Column | Holds |
+|--------|-------|
+| Time, #, Firewall, Hostname, HA, HA Peer | As in every results file |
+| Macro, Command | The macro and the command's CLI line |
+| Status | `OK`; `EMPTY` (no reply text - e.g. a state key the firewall doesn't have); `FAILED` with the reason |
+| Key, Value | `key: value` reply lines split in two (`cfg.mgmtsrvr.http2-status` / `False`); XML replies flattened by path (`system/sw-version`, `hw/entry[ethernet1/1]/state`); any other text as one `(text)` value |
+
+Each firewall runs its commands in turn. If the firewall stops answering, or its session ends, the rest are marked `FAILED - not run`.
+
+##### 1 - View Macros
+
+Lists every macro in the macro folder: when and on what it was validated (or `NO`), number of commands, how many fail the tool's checks now (any stops it running), and when it was recorded and changed.
+
+- **Delete Macros:** pick one or more by number (`all` isn't accepted), then confirm. Each file is kept as `<file>.yaml.bak`, so a delete can be undone.
+
+##### 2 - Edit Macro
+
+Pick one macro.
+
+```text
+=== Edit Macro: HTTP2 status ===
+1 - Commands (2)
+2 - Name and Description
+3 - Delete Macro
+4 - Save Changes
+0 - Back
+```
+
+A macro that isn't validated shows as `Edit Macro: <name> - not validated`.
+
+**Commands** shows the stack: each command's CLI line, and whether it passes the tool's checks.
+
+- **Remove Commands:** a mistyped or unwanted command is just removed. Removing one never affects the others.
+- **Move a Command:** to a new position.
+- **Change a Value:** lists the command's values (a filter key, an interface name), and only those can change. It's offered only for a command that passes the checks. The CLI line and the XML are both rebuilt from the recorded structure, so they always match. The keywords can't be edited: for a different command, record it and remove this one.
+- **Add Commands by Recording (SSH):** records on a firewall as above, and the commands are added at the end.
+
+Changes are kept until **Save Changes**, which refuses while any command fails the tool's checks. Whether the macro stays validated:
+
+| Change | After saving |
+|--------|--------------|
+| Remove, move, rename, describe, or add commands by recording | Still validated, if it was. Nothing went in that you haven't run live. |
+| Change a value | Not validated. That command, as it is now, has never been run, so the macro has to go through [Validate Macro](#6---validate-macro). |
+
+Saving keeps the previous file as `.bak`. Renaming changes the file name too, and the old file is kept as `.bak`. Leaving with unsaved changes asks first. Delete Macro works as in View Macros, once changes are saved or dropped.
+
+##### 7 - Settings
+
+```text
+=== Macro Settings ===
+1 - Allow List (22 command(s))
+2 - macro_folder [macros]
+0 - Back
+```
+
+- **macro_folder** is stored in `config.yml`, like every application setting. It's also under Settings > Application Settings > Files & Logs. Macros already in the old folder aren't moved; move the files yourself.
+
+###### Allow list
+
+`config/macro_allowlist.yaml`, created from `config/skeleton_macro_allowlist.yaml` the first time it's needed. It's a documented list: each entry has a `command` and a `note`. A macro can only hold commands whose words start with an entry: `show system state` allows `show system state filter cfg.mgmtsrvr.http2-status`. A command that isn't covered isn't saved from a recording or an import. If an entry is removed later, every macro using it stops running.
+
+- **Changing it is a separate action.** Use Macros > Settings > Allow List (Add a Command, Remove Commands, Revert Allow List), or edit the file. Each change is saved straight away, keeping the file's comments, and the copy before it is `macro_allowlist.yaml.bak`.
+- **An entry must start with `show` or `test` and name at least one more word.** An entry breaking the fixed rules is skipped with a warning.
+- **Left out of the default list:** `show config` (the whole configuration, password hashes included), and every `test` command. A `test` entry can only name one of the read-only test commands in the fixed rules, such as `test security-policy-match` or `test routing fib-lookup`.
+
+#### 10 - Retry Authentication
 
 Only shown while at least one firewall has no API key: it failed, was skipped, or its session ended. The count in the label is worked out each time Palo Firewall Management is shown, so it follows failures, expiries and retries.
 
@@ -912,6 +1127,7 @@ At start-up, logs and results files older than `log_retention_days` are deleted.
 | `download_folder` | `%USERPROFILE%\Downloads` | Where snapshots, system state backups and log search CSVs are saved |
 | `log_folder` | `logs` | Where run logs are written |
 | `log_retention_days` | `30` | Logs older than this are deleted at start-up; `0` keeps them all |
+| `macro_folder` | `macros` | Where [macros](#9---macros) are kept (not in the repo); a macro file dropped in here can't run until you've validated it |
 | `max_parallel_downloads` | `10` | Most firewalls downloading a PAN-OS image at once; `0` = no limit |
 | `disk_warn_percent` | `90` | Disk use a PAN-OS download may bring `/opt/pancfg` or `/opt/panrepo` up to before you're asked whether to include the firewall; `0` skips the disk check |
 | `queue_timeout` | `1800` | Seconds a download or content install waits for a firewall's running jobs to finish; `0` skips a busy firewall instead |
@@ -965,13 +1181,16 @@ Net_Dev_CLI/
 │   ├── health_checks.yaml      # Your health check thresholds (not in repo)
 │   ├── health_checks.yaml.bak  # The copy before the last threshold change (not in repo)
 │   ├── known_certs.txt         # Certificates trusted on first use, verify_ssl: false (not in repo)
+│   ├── macro_allowlist.yaml    # Your macro allow list (not in repo)
 │   ├── skeleton_config.yml     # Configuration template
-│   └── skeleton_health_checks.yaml  # Health check thresholds template
+│   ├── skeleton_health_checks.yaml  # Health check thresholds template
+│   └── skeleton_macro_allowlist.yaml  # Macro allow list template
 ├── data/
 │   └── devices.csv             # Your local data file (not in repo)
 ├── dist/
 │   └── Net_Dev_CLI.exe  # Built by build_exe.ps1 (not in repo)
 ├── logs/                       # Run logs (not in repo)
+├── macros/                     # Your macros, one YAML file each (not in repo; macro_folder)
 ├── .gitlab-ci.yml              # GitLab SAST and secret detection (used when the repo is on GitLab)
 ├── build_exe.ps1               # Builds the standalone EXE with PyInstaller
 ├── palo_image_updater.py       # The tool

@@ -4,10 +4,13 @@ Usage:  poetry run python palo_image_updater.py
 
 Credentials and API keys are held in memory for this run only and never written to disk.
 """
+import codecs
 import contextlib
 import getpass
 import hashlib
+import hmac
 import ipaddress
+import json
 import os
 import re
 import secrets
@@ -17,6 +20,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -656,6 +660,10 @@ SETTING_CATEGORIES = {
                 "Where each run's log is written. A relative path is relative to the tool's folder.", restart=True),
         Setting('log_retention_days', 'number', 30,
                 "Logs older than this many days are deleted at start-up. 0 keeps them all.", 0, restart=True),
+        Setting('macro_folder', 'path', 'macros',
+                "Where macros are kept (Palo Firewall Management > Macros). A relative path is relative to the "
+                "tool's folder. A macro file someone gives you can be dropped in here; it can't run until "
+                "you've validated it (Validate Macro)."),
     ],
 }
 # Shown in the JumpHosts menu
@@ -956,7 +964,8 @@ def config_blocks(lines):
 
 def config_yaml(key, value):
     """key: value as YAML lines. A list is written on one line, [a, b]."""
-    return yaml.safe_dump({key: value}, sort_keys=False, default_flow_style=None if isinstance(value, list) else False,
+    flow = isinstance(value, list) and not any(isinstance(item, (dict, list)) for item in value)
+    return yaml.safe_dump({key: value}, sort_keys=False, default_flow_style=None if flow else False,
                           allow_unicode=True, width=1000)
 
 
@@ -1812,7 +1821,10 @@ class Firewall:
         return self.parse(self.send(data, timeout))
 
     def op(self, cmd, timeout=None):
-        # A malformed command is a bug in this tool; catch it here rather than send it
+        # A malformed command is a bug in this tool; catch it here rather than send it. The tool never
+        # builds one with a declaration, DOCTYPE or comment, so one that has them isn't sent either.
+        if '<!' in cmd or '<?' in cmd:
+            raise PanError(f"tool error - this command has an XML declaration or DOCTYPE, so it wasn't sent: {cmd}")
         try:
             ET.fromstring(cmd)
         except ET.ParseError as e:
@@ -5709,39 +5721,10 @@ def connect_ssh(firewalls, config):
     Host keys are checked as ssh always does (your known_hosts); the tool never turns that off.
     """
     stage('Connect via SSH')
-    if not SSH_CLIENT.exists():
-        print(f"Windows' OpenSSH client isn't installed ({SSH_CLIENT} not found). Add 'OpenSSH Client' "
-              f"under Settings > System > Optional features, then try again.")
-        return
-    blocker = ssh_fill_blocker(ssh_version())
-    if blocker:
-        print(f"ssh will ask for the password: {blocker}.")
-    print()
-    for fw in firewalls:
-        if blocker:
-            note = ''
-        elif CREDENTIALS.fills(fw):
-            note = '  (password filled in)'
-        else:
-            note = f"  (you type the password - not authenticated: {fw.auth_result or 'not tried'})"
-        print(f"  {fw}{note}")
-    chosen = pick('Connect to', {fw.number: fw for fw in firewalls}, single=True)
-    if not chosen:
-        return
-    fw = chosen[0]
-    username = CREDENTIALS.username or prompt('Username', getpass.getuser())
-    jump = None
-    if config['jump_hosts'] and confirm("Use a JumpHost?"):
-        jump = pick_jump_host(config, 'JumpHost')
-        if jump is None:
-            print("No JumpHost picked - nothing started.")
-            return
-        try:
-            jump_route(config['jump_hosts'], jump, config[JUMP_CHAINING.key])
-        except ValueError as e:
-            print(f"That JumpHost can't be used: {e}. Fix it under Settings > Application Settings > JumpHosts.")
-            return
-    run_ssh(fw, username, fill=not blocker and CREDENTIALS.fills(fw), config=config, jump=jump)
+    target = ssh_target(firewalls, config, 'Connect to')
+    if target:
+        fw, username, jump, fill = target
+        run_ssh(fw, username, fill=fill, config=config, jump=jump)
 
 
 def run_ssh(fw, username, fill, config=None, jump=None):
@@ -5761,30 +5744,22 @@ def run_ssh(fw, username, fill, config=None, jump=None):
     print(f"Type exit on the firewall to come back to {MANAGEMENT_MENU}.\n")
     log_only(f"SSH session to {fw} ({host}) as {username}" + (f" via {route}" if route else '') + " started"
              + (' - password filled in' if fill else ''))
-    env = ssh_env()
-    command = [str(SSH_CLIENT), '-l', username, host]
     code = None
-    with ACTIVITY.hold(), contextlib.ExitStack() as stack:
-        if jump:
-            try:
-                path = stack.enter_context(ssh_config_file(config))
-            except (OSError, ValueError) as e:
-                print(f"Could not write the JumpHost settings for ssh: {e}")
-                return
-            command = [str(SSH_CLIENT), '-F', path, '-J', config['jump_hosts'][jump]['host'], '-l', username, host]
-        if fill:
-            server = stack.enter_context(AskpassServer(CREDENTIALS.password, f"{username}@{host}"))
-            env.update({'SSH_ASKPASS': sys.executable, 'SSH_ASKPASS_REQUIRE': 'force',
-                        ASKPASS_ENV: server.env_value})
-        sys.stdout.flush()
-        # Ctrl+C belongs to ssh (and the firewall's CLI) while the session runs, not to this tool
-        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    with ACTIVITY.hold():
         try:
-            code = subprocess.run(command, env=env).returncode
-        except OSError as e:
-            print(f"Could not start ssh: {e.strerror or e}")
-        finally:
-            signal.signal(signal.SIGINT, previous)
+            with ssh_launch(fw, username, fill, config, jump) as (command, env):
+                sys.stdout.flush()
+                # Ctrl+C belongs to ssh (and the firewall's CLI) while the session runs, not to this tool
+                previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+                try:
+                    code = subprocess.run(command, env=env).returncode
+                except OSError as e:
+                    print(f"Could not start ssh: {e.strerror or e}")
+                finally:
+                    signal.signal(signal.SIGINT, previous)
+        except SshLaunchError as e:
+            print(e)
+            return
     if code is None:
         return
     log_only(f"SSH session to {fw} ended (ssh exit code {code})")
@@ -5792,6 +5767,1988 @@ def run_ssh(fw, username, fill, config=None, jump=None):
         print(f"\nssh couldn't connect or log in to {fw} - its message is above.")
     else:
         print(f"\nSSH session to {fw} ended.")
+
+
+# ---------------------------------------------------------------- temporary files
+
+# Temporary files - a macro recording's capture of the SSH session - live in TEMP, never next to the
+# tool. Each is deleted when its work is done, when the tool exits or its window closes, and (for one
+# left by a run that was killed) at the next start. Anything kept goes to the log folder.
+TEMP_DIR = Path(tempfile.gettempdir()) / 'Net_Dev_CLI'
+TEMP_NAME = re.compile(r'^capture-(\d+)-[0-9a-f]+\.raw$')
+TEMP_FILES = set()
+
+
+def pid_running(pid):
+    """Whether process pid is still running. True when it can't be told, so a file is never taken
+    from a run that's still going."""
+    if pid == os.getpid() or os.name != 'nt':
+        return True
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    handle = kernel32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return code.value == 259   # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def purge_stale_temp():
+    """Delete capture files left in TEMP by a run of the tool that has ended (killed, or a power loss)."""
+    try:
+        paths = list(TEMP_DIR.iterdir())
+    except OSError:
+        return
+    for path in paths:
+        match = TEMP_NAME.match(path.name)
+        if match and not pid_running(int(match[1])):
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+
+def remove_temp(path):
+    """Delete a temporary file. One that can't be deleted yet (still open) stays listed for the next
+    cleanup, and the start-up purge catches it if the tool ends first."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return
+    TEMP_FILES.discard(path)
+
+
+@contextlib.contextmanager
+def temp_capture():
+    """A new, empty capture file in TEMP for one recording; deleted when the block ends, however it ends."""
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    path = TEMP_DIR / f"capture-{os.getpid()}-{secrets.token_hex(4)}.raw"
+    path.open('xb').close()
+    TEMP_FILES.add(path)
+    try:
+        yield path
+    finally:
+        remove_temp(path)
+
+
+def cleanup_temp_files():
+    """Delete this run's temporary files: at exit, or when the console window closes."""
+    for path in list(TEMP_FILES):
+        remove_temp(path)
+
+
+# ---------------------------------------------------------------- macros
+
+# Macros (Palo Firewall Management option 9): CLI commands recorded on one firewall over SSH with
+# debug cli on, which makes PAN-OS print, for each command, its own parser reading of the line and the
+# XML it sends. That XML is replayed over the XML API on many firewalls, and the replies go to a CSV.
+MACRO_HEADER = ("# Net_Dev_CLI macro - change it under Palo Firewall Management > Macros > Edit Macro. A copy changed\n"
+                "# anywhere else, or validated on another PC, can't run until it's validated again here.\n")
+# This Windows user's key for macro validation stamps, on this PC. A macro is stamped with it when a
+# person has run every command in it on a live firewall (a recording, or Validate Macro); a file whose
+# stamp doesn't match - changed by hand, or stamped by another copy of the tool - doesn't run until it
+# has been validated again here. The key is kept outside the tool's folder so a copy of the folder
+# doesn't carry it.
+MACRO_KEY_PATH = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'Net_Dev_CLI' / 'macro_stamp.key'
+MACRO_FIELDS = ('name', 'description', 'recorded', 'modified', 'validated', 'commands', 'stamp')
+ALLOWLIST_PATH = BASE_DIR / 'config' / 'macro_allowlist.yaml'
+ALLOWLIST_SKELETON = BUNDLE_DIR / 'config' / 'skeleton_macro_allowlist.yaml'
+MACRO_OK, MACRO_EMPTY, MACRO_BLOCKED, MACRO_REFUSED = 'OK', 'EMPTY', 'BLOCKED', 'REFUSED'
+# The risk gate's fixed rules - no allow list entry opens these up
+MACRO_ROOTS = ('show', 'test')
+MACRO_TAG = re.compile(r'^[a-z0-9][a-z0-9._-]*$')
+# A value (a filter key, an interface, an address, a name) may only hold these characters
+MACRO_VALUE = re.compile(r'^[A-Za-z0-9 ._\-/:@,+=*\[\]]+$')
+MACRO_VALUE_CHARS = "letters, digits, spaces and . _ - / : @ , + = * [ ]"
+# test commands that only look something up. Others act (test vpn brings a tunnel up, test arp sends
+# ARP, test authentication logs in), so they can't go in a macro whatever the allow list says.
+MACRO_READ_ONLY_TESTS = (('security-policy-match',), ('nat-policy-match',), ('pbf-policy-match',),
+                         ('decryption-policy-match',), ('qos-policy-match',), ('routing', 'fib-lookup'), ('url',),
+                         ('url-info-host',), ('dns-proxy', 'query'))
+MACRO_REFUSED_WORDS = {'follow': "it never ends"}
+MACRO_MAX_ELEMENTS = 40
+MACRO_MAX_VALUE = 256
+MACRO_NAME = re.compile(r'^[\w][\w .()+-]{0,59}$')
+# On screen, a command whose replies have more values than this is summed up, with the detail in the CSV
+MACRO_SUMMARY_KEYS = 5
+# Sent by the tool when a recording starts (in this order), and before it ends. All three are settings
+# of this CLI session only, not configuration.
+RECORD_SETUP = ('set cli pager off', 'set cli terminal width 500', 'debug cli on')
+RECORD_END = 'debug cli off'
+SESSION_PROMPT = re.compile(r'(\S+@\S+?)([>#]) ?$')
+# Windows console special keys (after '\x00' or '\xe0') -> what a terminal sends
+KEY_SEQUENCES = {'H': '\x1b[A', 'P': '\x1b[B', 'M': '\x1b[C', 'K': '\x1b[D', 'G': '\x1b[H', 'O': '\x1b[F',
+                 'S': '\x1b[3~'}
+ANSI_ESCAPE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]')
+RECORDED_REQUEST = re.compile(r'<request\b.*?</request>', re.DOTALL)
+RECORDED_RESPONSE = re.compile(r'<response\b.*?</response>', re.DOTALL)
+RECORDED_TRACE = re.compile(r'\((?:container-tag|leaf-tag):[^\n]*\)')
+PROMPT_LINE = re.compile(r'^(\S+@\S+?)([>#]) ?(.*)$')
+CLI_REFUSED = re.compile(r'Invalid syntax|Unknown command|Server error|Validation Error', re.IGNORECASE)
+TRACE_TAGS = {'container-tag', 'leaf-tag', 'value', 'pop-tag'}
+KEY_VALUE_LINE = re.compile(r'^\s*([^:\s][^:]{0,79}?)\s*:(?:\s+(.*))?$')
+
+
+# ---- reading a recording
+
+def source_text(raw):
+    """Captured session bytes as text for the parser: terminal escape sequences removed and line ends
+    made plain. Nothing is joined or re-wrapped - the capture is what the firewall sent, not the screen."""
+    text = ANSI_ESCAPE.sub('', raw.decode('utf-8', 'replace'))
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+def looks_wrapped(request):
+    """Whether a recorded XML request shows the screen's wrapping: a line break or padding spaces in it.
+    PAN-OS writes a request on one line with single spaces, so a capture of what it sent never does."""
+    return '\n' in request or '  ' in request
+
+
+def apply_backspaces(line):
+    """A typed line as it ended up: each backspace removes the character before it."""
+    out = []
+    for ch in line:
+        if ch in '\x08\x7f':
+            if out:
+                out.pop()
+        elif ch >= ' ' or ch == '\t':
+            out.append(ch)
+    return ''.join(out)
+
+
+def prompt_line(line):
+    """(mode '>' or '#', what was typed) for a CLI prompt line, or None."""
+    match = PROMPT_LINE.match(apply_backspaces(line).strip())
+    return (match[2], match[3].strip()) if match else None
+
+
+def typed_command(before):
+    """(typed, mode, parser line) for the XML request that follows before, or (None, None, None).
+
+    A typed command shows as: the prompt line with the command, its parser line, the eol-matched line
+    and blank lines, then the request. Only that, read backwards from the request, counts - a request
+    that merely appears in a command's output (a log message, a description) doesn't."""
+    lines = before.split('\n')
+    i = len(lines) - 1
+
+    def skip_blank(i):
+        while i >= 0 and not lines[i].strip():
+            i -= 1
+        return i
+    i = skip_blank(i)
+    if i >= 0 and lines[i].strip().startswith('((eol-matched'):
+        i = skip_blank(i - 1)
+    if i < 0 or not RECORDED_TRACE.fullmatch(lines[i].strip()):
+        return None, None, None
+    trace = lines[i].strip()
+    i = skip_blank(i - 1)
+    prompt = prompt_line(lines[i]) if i >= 0 else None
+    if not prompt or not prompt[1]:
+        return None, None, None
+    return prompt[1], prompt[0], trace
+
+
+def recorded_commands(text):
+    """The commands in a capture: ([{'typed', 'mode', 'trace', 'request', 'response'}], [(typed, CLI
+    message)]). Each is found by the XML request debug cli printed for it; the parser line before it
+    and the reply after it belong to it. The second list holds the lines the CLI refused (Invalid
+    syntax, Unknown command...), which sent nothing."""
+    found = []
+    matches = list(RECORDED_REQUEST.finditer(text))
+    position = 0
+    for i, match in enumerate(matches):
+        before = text[position:match.start()]
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        response = RECORDED_RESPONSE.search(text, match.end(), end)
+        typed, mode, trace = typed_command(before)
+        found.append({'typed': typed, 'mode': mode, 'trace': trace, 'request': match.group(0),
+                      'response': response.group(0) if response else None})
+        position = response.end() if response else match.end()
+    lines = text.split('\n')
+    refused = []
+    for i, line in enumerate(lines):
+        prompt = prompt_line(line)
+        if prompt and prompt[1]:
+            message = next((later.strip() for later in lines[i + 1:i + 4] if CLI_REFUSED.search(later)), None)
+            if message:
+                refused.append((prompt[1], message))
+    return found, refused
+
+
+def trace_xml(root, trace):
+    """The command XML that a debug cli parser line describes, under root (show, test...).
+    container-tag opens an element, leaf-tag adds one whose text is the value that follows, pop-tag
+    closes the open element. ValueError for anything else - nothing is guessed."""
+    inner = trace.strip()
+    if not (inner.startswith('(') and inner.endswith(')')):
+        raise ValueError("not a parser line")
+    parts = []
+    for token in inner[1:-1].split():
+        if re.fullmatch(r'[a-z][a-z-]*:', token):
+            parts.append([token[:-1], []])
+        elif parts:
+            parts[-1][1].append(token)
+        else:
+            raise ValueError(f"unexpected '{token}'")
+    top = ET.Element(root)
+    stack, leaf = [top], None
+    for tag, args in parts:
+        if tag not in TRACE_TAGS:
+            raise ValueError(f"'{tag}:' isn't understood")
+        if tag in ('container-tag', 'leaf-tag'):
+            if len(args) != 1:
+                raise ValueError(f"{tag} with {len(args)} names")
+            element = ET.SubElement(stack[-1], args[0])
+            if tag == 'container-tag':
+                stack.append(element)
+                leaf = None
+            else:
+                leaf = element
+        elif tag == 'value':
+            if leaf is None:
+                raise ValueError("a value without its keyword")
+            value = ' '.join(args)
+            if len(value) >= 2 and value[0] == value[-1] == '"':
+                value = value[1:-1]
+            leaf.text = value
+            leaf = None
+        else:
+            if args or len(stack) == 1:
+                raise ValueError("pop-tag with nothing open")
+            stack.pop()
+            leaf = None
+    if len(stack) != 1:
+        raise ValueError("an element is left open")
+    return top
+
+
+def element_shape(element):
+    """An element's keywords, values and children, whitespace aside - for comparing two forms of a command."""
+    return (element.tag, (element.text or '').strip(), tuple(element_shape(child) for child in element))
+
+
+def clean_element(element):
+    """A copy with only keywords and values (no attributes, no whitespace)."""
+    copy = ET.Element(element.tag)
+    text = (element.text or '').strip()
+    if text:
+        copy.text = text
+    for child in element:
+        copy.append(clean_element(child))
+    return copy
+
+
+def command_xml(element):
+    """'<show><system><info/></system></show>'. Macro elements have no attributes, so ' />' only ever
+    closes an empty element."""
+    return ET.tostring(element, encoding='unicode').replace(' />', '/>')
+
+
+def command_words(element):
+    """The CLI words of a command, in order: keywords, and each value as one word."""
+    words = [element.tag]
+    text = (element.text or '').strip()
+    if text:
+        words.append(text)
+    for child in element:
+        words += command_words(child)
+    return words
+
+
+def command_cli(element):
+    """The CLI line of a command, from its XML: 'show system state filter cfg.mgmtsrvr.http2-status'."""
+    return ' '.join(f'"{word}"' if re.search(r'\s', word) else word for word in command_words(element))
+
+
+# ---- the risk gate
+
+def hard_rule_problem(element):
+    """Why a command breaks one of the rules no allow list can change, or None: only show and test
+    commands, plain keywords and values (no attributes, no characters that could end or chain a
+    command), no never-ending commands, and a sensible size."""
+    if element.tag not in MACRO_ROOTS:
+        return f"it's a '{element.tag}' command - only show and test commands can go in a macro"
+    if element.tag == 'test' and not read_only_test(command_words(element)):
+        return "it's a test command that acts rather than looks something up"
+    count = 0
+    for item in element.iter():
+        count += 1
+        if item.attrib:
+            return "its XML has attributes"
+        if not MACRO_TAG.match(item.tag):
+            return f"'{item.tag}' isn't a CLI keyword"
+        if item.tag in MACRO_REFUSED_WORDS:
+            return f"it uses '{item.tag}' ({MACRO_REFUSED_WORDS[item.tag]})"
+        text = (item.text or '').strip()
+        if text and len(item):
+            return "its XML mixes a value with keywords"
+        if item is not element and (item.tail or '').strip():
+            return "its XML has text outside the keywords"
+        if text and not MACRO_VALUE.match(text):
+            return f"the value '{text[:40]}' has a character that isn't allowed (only {MACRO_VALUE_CHARS})"
+        if len(text) > MACRO_MAX_VALUE:
+            return f"a value is longer than {MACRO_MAX_VALUE} characters"
+    if count > MACRO_MAX_ELEMENTS:
+        return f"it has more than {MACRO_MAX_ELEMENTS} keywords and values"
+    return None
+
+
+def check_macro_command(command, allow):
+    """(status, reason) for one macro command ({'cli', 'xml'}), checked again each time it's saved or
+    run: REFUSED if it breaks a fixed rule, its XML isn't exactly in the plain form the tool writes
+    (so nothing ElementTree would drop or expand - a DOCTYPE, an entity, a comment - can reach the
+    firewall unchecked), or its CLI and XML don't match; BLOCKED if no allow list entry covers it;
+    OK to run."""
+    xml = command.get('xml') or ''
+    if '<!' in xml or '<?' in xml or '&' in xml:
+        return MACRO_REFUSED, "its XML has a declaration, comment or entity"
+    try:
+        element = ET.fromstring(xml)
+    except ET.ParseError:
+        return MACRO_REFUSED, "its XML can't be read"
+    problem = hard_rule_problem(element)
+    if problem:
+        return MACRO_REFUSED, problem
+    if command_xml(clean_element(element)) != xml:
+        return MACRO_REFUSED, "its XML isn't in the plain form a recording writes"
+    if command_cli(element) != command.get('cli'):
+        return MACRO_REFUSED, "its CLI and XML don't match"
+    words = command_words(element)
+    if not any(words[:len(entry)] == entry for entry in allow):
+        return MACRO_BLOCKED, "not in the allow list"
+    return MACRO_OK, ''
+
+
+def read_only_test(words):
+    """Whether test command words (['test', 'routing', 'fib-lookup', ...]) are one of the read-only ones."""
+    rest = tuple(words[1:])
+    return any(rest[:len(prefix)] == prefix for prefix in MACRO_READ_ONLY_TESTS)
+
+
+def allow_entry_problem(command):
+    """Why a text can't be an allow list entry, or None."""
+    words = command.split()
+    if not words:
+        return "it's empty"
+    if words[0] not in MACRO_ROOTS:
+        return "it has to start with show or test"
+    if len(words) < 2:
+        return f"'{words[0]}' alone would allow every {words[0]} command - name at least one more word"
+    if words[0] == 'test' and not read_only_test(words):
+        return ("only read-only test commands: "
+                + ', '.join('test ' + ' '.join(prefix) for prefix in MACRO_READ_ONLY_TESTS))
+    for word in words:
+        if not MACRO_VALUE.match(word):
+            return f"'{word}' has a character that isn't allowed (only {MACRO_VALUE_CHARS})"
+    return None
+
+
+def allowlist_items():
+    """The allow list file's entries as written: [{'command', 'note'}]. Created from the skeleton the
+    first time. OSError, yaml.YAMLError or ValueError if it can't be read."""
+    if not ALLOWLIST_PATH.exists():
+        print(f"Macro allow list not found - creating {ALLOWLIST_PATH} from the skeleton.")
+        ALLOWLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ALLOWLIST_SKELETON, ALLOWLIST_PATH)
+    raw = yaml.safe_load(ALLOWLIST_PATH.read_text(encoding='utf-8')) or {}
+    if not isinstance(raw, dict):
+        raise ValueError("it isn't key: value settings - it needs an 'allowed:' list")
+    entries = raw.get('allowed')
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        raise ValueError("'allowed' isn't a list")
+    items = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            items.append({'command': ' '.join(str(entry.get('command') or '').split()),
+                          'note': str(entry.get('note') or '')})
+        else:
+            items.append({'command': ' '.join(str(entry or '').split()), 'note': ''})
+    return items
+
+
+def load_allowlist(quiet=False):
+    """The allow list as word lists, e.g. ['show', 'system', 'state']: a macro command runs only if its
+    words start with one of them. Read each time it's used. An entry that can't be one is skipped with
+    a warning; a file that can't be read allows nothing."""
+    try:
+        items = allowlist_items()
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as e:
+        if not quiet:
+            print(f"WARNING: can't read {ALLOWLIST_PATH} ({getattr(e, 'strerror', None) or e}) - no macro "
+                  f"command will run until it's fixed.")
+        return []
+    allow = []
+    for item in items:
+        problem = allow_entry_problem(item['command'])
+        if problem:
+            if not quiet:
+                print(f"WARNING: allow list entry '{item['command']}' skipped - {problem}.")
+            continue
+        allow.append(item['command'].split())
+    return allow
+
+
+# ---- macro files
+
+class Macro:
+    """One macro file: its name, description, when it was recorded, changed and validated (when, on
+    what model and PAN-OS version), and its commands ({'cli', 'xml'}). stamped: it's validated - its
+    stamp matches this user's key, so this tool stamped it as it is now, after a person ran every
+    command in it on a live firewall (a recording, or Validate Macro)."""
+
+    def __init__(self, path, data, stamped=False):
+        self.path, self.stamped = path, stamped
+        self.name = ' '.join(str(data.get('name') or path.stem).split())
+        self.description = str(data.get('description') or '')
+        self.recorded = str(data.get('recorded') or '')
+        self.modified = str(data.get('modified') or '')
+        self.validated = str(data.get('validated') or '')
+        self.commands = [{'cli': str(c.get('cli') or ''), 'xml': str(c.get('xml') or '')}
+                         for c in data.get('commands') or [] if isinstance(c, dict)]
+
+    def data(self):
+        data = {'name': self.name, 'description': self.description, 'recorded': self.recorded,
+                'modified': self.modified}
+        if self.validated:
+            data['validated'] = self.validated
+        data['commands'] = [{'cli': c['cli'], 'xml': c['xml']} for c in self.commands]
+        return data
+
+
+class MacroKeyError(OSError):
+    """The stamp key can't be read or made, so no macro can be stamped or trusted."""
+
+
+def macro_folder(config):
+    """Where macros are kept: macro_folder in config.yml (macros next to the tool by default)."""
+    return config_folder(config.get('macro_folder') or SETTINGS['macro_folder'].default)
+
+
+def macro_key():
+    """This Windows user's stamp key, made on first use. MacroKeyError if it can't be read or made; a
+    key file that's there but unreadable is never replaced, as that would quietly re-trust every file."""
+    for _ in range(2):
+        try:
+            key = bytes.fromhex(MACRO_KEY_PATH.read_text(encoding='ascii').strip())
+        except FileNotFoundError:
+            try:
+                MACRO_KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
+                with open(MACRO_KEY_PATH, 'x', encoding='ascii') as f:
+                    f.write(secrets.token_hex(32))
+            except FileExistsError:
+                pass
+            except OSError as e:
+                raise MacroKeyError(f"the macro stamp key {MACRO_KEY_PATH} can't be made: {e.strerror or e}")
+            continue
+        except (OSError, ValueError) as e:
+            raise MacroKeyError(f"the macro stamp key {MACRO_KEY_PATH} can't be read ({getattr(e, 'strerror', None) or e})"
+                                f" - fix or delete it; deleting it means every macro has to be validated again")
+        if len(key) < 32:
+            raise MacroKeyError(f"the macro stamp key {MACRO_KEY_PATH} is too short - delete it to make a new one; "
+                                f"every macro then has to be validated again")
+        return key
+    raise MacroKeyError(f"the macro stamp key {MACRO_KEY_PATH} can't be read")
+
+
+def macro_stamp(macro, key):
+    """The stamp for a macro as it is: an HMAC of everything in the file but the stamp."""
+    body = json.dumps(macro.data(), sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+    return hmac.new(key, body.encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def macro_file_problem(data):
+    """Why a loaded file isn't a macro the tool would write, or None. Checked before anything in it
+    is used, so a file changed by hand can't slip in a field or a command of another shape."""
+    if not isinstance(data, dict):
+        return "it isn't a macro"
+    extra = [str(field) for field in data if field not in MACRO_FIELDS]
+    if extra:
+        return f"it has fields a macro doesn't ({', '.join(extra)})"
+    if not isinstance(data.get('name'), str) or not MACRO_NAME.match(' '.join(data['name'].split())):
+        return "its name is missing, or isn't one a macro can have"
+    for field in ('description', 'recorded', 'modified', 'validated', 'stamp'):
+        if data.get(field) is not None and not isinstance(data[field], str):
+            return f"its {field} isn't text"
+    commands = data.get('commands')
+    if not isinstance(commands, list) or not commands:
+        return "it has no list of commands"
+    for number, command in enumerate(commands, 1):
+        if (not isinstance(command, dict) or set(command) != {'cli', 'xml'}
+                or not all(isinstance(command[k], str) for k in ('cli', 'xml'))):
+            return f"command {number} isn't just a cli and an xml"
+    return None
+
+
+def load_macros(config, quiet=False):
+    """Every macro in the macro folder, by name, each marked validated (stamped) or not. A file that
+    isn't a macro is reported and left out. quiet: no warnings."""
+    folder = macro_folder(config)
+    say = (lambda text: None) if quiet else print
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        say(f"WARNING: can't create the macro folder {folder}: {e.strerror or e}")
+    try:
+        key = macro_key()
+    except MacroKeyError as e:
+        say(f"WARNING: {e}. No macro can run until it's sorted out.")
+        key = None
+    try:
+        paths = sorted(folder.glob('*.yaml'))
+    except OSError:
+        paths = []
+    macros = []
+    for path in paths:
+        try:
+            data = yaml.safe_load(path.read_text(encoding='utf-8'))
+            problem = macro_file_problem(data)
+            if problem:
+                raise ValueError(problem)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as e:
+            why = ' '.join(str(getattr(e, 'strerror', None) or e).split())
+            say(f"WARNING: macro file {path} left out - {why}")
+            continue
+        macro = Macro(path, data)
+        stamp = data.get('stamp')
+        macro.stamped = bool(key and stamp and hmac.compare_digest(stamp.encode('utf-8'),
+                                                                   macro_stamp(macro, key).encode('utf-8')))
+        macros.append(macro)
+    macros.sort(key=lambda m: (m.name.lower(), m.path.name))
+    seen = {}
+    for macro in macros:
+        other = seen.setdefault(macro.name.lower(), macro)
+        if other is not macro:
+            say(f"WARNING: {other.path.name} and {macro.path.name} are both named {macro.name} - rename one in Edit Macro.")
+    return macros
+
+
+def macro_file_name(name):
+    slug = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')
+    return f"{slug or 'macro'}.yaml"
+
+
+def macro_name_problem(name, macros, folder, keep=None):
+    """Why name can't be a macro's name, or None. Names are unique, and so are their file names (keep
+    is the macro being renamed)."""
+    if not MACRO_NAME.match(name):
+        return "use up to 60 letters, numbers, spaces and . ( ) + - _, starting with a letter or number"
+    for macro in macros:
+        if macro is keep:
+            continue
+        if macro.name.lower() == name.lower():
+            return f"there's already a macro named {macro.name} ({macro.path.name})"
+        if macro.path.name == macro_file_name(name):
+            return f"its file name would be the same as {macro.name}'s ({macro.path.name})"
+    target = folder / macro_file_name(name)
+    if target.exists() and (keep is None or target != keep.path):
+        return f"{target} already exists"
+    return None
+
+
+def write_macro(macro, path, validated=None):
+    """Write a macro to path through a .tmp file, so a failed write leaves the old one; a file it
+    replaces is kept as <name>.yaml.bak. A file that already holds exactly this is left alone.
+
+    validated: None writes it not validated (no stamp - it can't run until Validate Macro); text (when,
+    and on what model and PAN-OS) writes it validated, stamped with this user's key. Only a person
+    running every command on a live firewall - a recording, or Validate Macro - may pass that text, or
+    keep a validated macro validated when nothing new goes into it (Edit: remove, move, rename).
+    Sets macro.validated and macro.stamped. OSError (MacroKeyError: no key to stamp with) if it isn't
+    written."""
+    macro.validated = validated or ''
+    data = macro.data()
+    if validated:
+        data['stamp'] = macro_stamp(macro, macro_key())
+    text = MACRO_HEADER + yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=1000,
+                                         default_flow_style=False)
+    try:
+        same = path.read_text(encoding='utf-8') == text
+    except (OSError, UnicodeDecodeError):
+        same = False
+    if not same:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + '.tmp')
+        temp.write_text(text, encoding='utf-8', newline='')
+        if path.exists():
+            shutil.copyfile(path, path.with_name(path.name + '.bak'))
+        os.replace(temp, path)
+    macro.stamped = bool(validated)
+
+
+def validated_text(fw):
+    """What a validated macro records about its validation: when, and the model and PAN-OS version it
+    ran on (no hostname or serial number goes in a macro file)."""
+    return f"{now_text()} on {fw.model or 'a firewall'} (PAN-OS {fw.sw_version or 'unknown'})"
+
+
+def now_text():
+    return f"{datetime.datetime.now():%Y-%m-%d %H:%M}"
+
+
+# ---- checks and validation
+#
+# The tool only checks syntax: the file's shape (load_macros), the fixed rules (only read-only show
+# and test commands, the CLI line and the XML in step, the plain XML form, allowed value characters)
+# and the allow list. Validation is done by a person: every command run, one at a time, on a live
+# firewall - a recording, or Validate Macro - and only then is a macro stamped.
+
+def macro_problems(macro, allow):
+    """What fails the tool's checks in a macro, as [(command number, its CLI line, why)]: a command that
+    breaks a fixed rule, or isn't on the allow list. A macro with any can't be validated or run."""
+    problems = []
+    for number, command in enumerate(macro.commands, 1):
+        status, reason = check_macro_command(command, allow)
+        if status != MACRO_OK:
+            problems.append((number, command['cli'], reason))
+    return problems
+
+
+def log_validation(label, problems):
+    """Each problem on its own line in the run log - where Validate and Run send you for the detail."""
+    for number, cli, why in problems:
+        log_only(f"Macro validation FAILED - {label}: " + (f"command {number} ({cli}): " if number else '') + why)
+
+
+def log_pointer():
+    return f"the run log, {LOG.path}" if LOG else "the messages above (no run log is being written)"
+
+
+# ---- recording
+
+class SessionRecorder:
+    """Runs one SSH session (ssh -tt) with the tool between ssh and the console. Every byte from the
+    firewall goes, unchanged, to the capture file (the source the parser reads afterwards) and to the
+    screen (for the engineer). Keys typed go to ssh. Once the firewall's prompt shows, the tool runs
+    RECORD_SETUP and says the recording has begun; typing exit at an operational prompt runs
+    RECORD_END first."""
+
+    def __init__(self, command, env, capture, wait, keys=None, screen=None):
+        self.command, self.env, self.capture, self.wait = command, env, capture, wait
+        self.keys = keys or console_key
+        self.screen = screen or (sys.stdout.stream if isinstance(sys.stdout, _Tee) else sys.stdout)
+        self.lock = threading.Lock()
+        self.prompt = threading.Event()
+        self.output = threading.Event()
+        self.tail = ''
+        self.mode = None
+        self.written = 0
+        # Line ends received so far: a prompt only counts as the next one once output has moved on
+        self.newlines = 0
+        # Where in the capture the recording began and ended (None: the end of the session), whether it
+        # began, and why not
+        self.start = 0
+        self.end = None
+        self.began = False
+        self.problem = ''
+
+    def pump(self, proc, out):
+        decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        while True:
+            try:
+                chunk = proc.stdout.read(4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out.write(chunk)
+            out.flush()
+            text = decoder.decode(chunk)
+            with contextlib.suppress(Exception):
+                self.screen.write(text)
+                self.screen.flush()
+            self.output.set()
+            with self.lock:
+                self.written += len(chunk)
+                self.newlines += text.count('\n')
+                self.tail = (self.tail + ANSI_ESCAPE.sub('', text))[-500:]
+                last = self.tail.replace('\r', '\n').rsplit('\n', 1)[-1]
+                match = SESSION_PROMPT.search(last)
+                if match:
+                    self.mode = match[2]
+                    self.prompt.set()
+
+    def wait_prompt(self, proc, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.prompt.wait(0.1):
+                return True
+            if proc.poll() is not None:
+                return False
+        return False
+
+    def send(self, proc, text):
+        try:
+            proc.stdin.write(text.encode('utf-8'))
+            proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def send_line(self, proc, line, timeout=10):
+        self.prompt.clear()
+        return self.send(proc, line + '\r') and self.wait_prompt(proc, timeout)
+
+    def say(self, text):
+        with contextlib.suppress(Exception):
+            self.screen.write(text)
+            self.screen.flush()
+
+    BANNER = "Macro recording has begun - run the commands, then type exit."
+
+    def setup(self, proc):
+        """At the firewall's first prompt: RECORD_SETUP, then the recording begins. False if it failed."""
+        for line in RECORD_SETUP:
+            if not self.send_line(proc, line):
+                self.problem = f"the firewall didn't answer '{line}'"
+                return False
+        with self.lock:
+            self.start = self.written
+        self.began = True
+        self.say(f"\n\n*** {self.BANNER} ***\n")
+        self.prompt.clear()
+        self.send(proc, '\r')
+        return True
+
+    def relay(self, proc):
+        """Pass keys to ssh until it ends; the recording is set up when the firewall's prompt first
+        shows (keys typed before then - a forced password change - go to ssh as usual). The line being
+        typed is followed while that's possible (it isn't after arrows, Tab or ?), so exit at an
+        operational prompt can turn debug cli off first - after the recording's end is marked, so the
+        tool's own command isn't read as part of it."""
+        line = ''
+        while proc.poll() is None:
+            if not self.began and self.prompt.is_set() and not self.setup(proc):
+                return
+            key = self.keys()
+            if key is None:
+                time.sleep(0.02)
+                continue
+            if not key:
+                continue
+            if key == '\r':
+                if (self.began and line is not None and line.strip().lower() in ('exit', 'quit')
+                        and self.mode == '>'):
+                    with self.lock:
+                        self.end = self.written
+                    self.send(proc, '\x7f' * len(line))
+                    self.send_line(proc, RECORD_END, timeout=5)
+                    self.send(proc, 'exit\r')
+                else:
+                    self.send(proc, '\r')
+                line = ''
+                continue
+            if key in ('\x08', '\x7f'):
+                key = '\x7f'
+                if line:
+                    line = line[:-1]
+            elif len(key) == 1 and key.isprintable() and key != '?':
+                if line is not None:
+                    line += key
+            else:
+                line = None
+            if not self.send(proc, key):
+                break
+
+    def session(self, proc):
+        """Wait for the session to open (the firewall's first output) - logging in, approving MFA - then
+        hand the keyboard over until ssh ends. Ctrl+C while waiting cancels; once the session is open,
+        Ctrl+C is a key for the firewall."""
+        deadline = time.monotonic() + self.wait
+        try:
+            while not self.output.wait(0.1):
+                if proc.poll() is not None:
+                    return
+                if time.monotonic() > deadline:
+                    self.problem = f"the session didn't open within {self.wait}s"
+                    return
+        except KeyboardInterrupt:
+            self.problem = "cancelled with Ctrl+C"
+            return
+        console_recording_modes()
+        self.relay(proc)
+        if not self.began and not self.problem:
+            self.problem = "the firewall's prompt never showed"
+
+    def run(self):
+        """Run the session and return ssh's exit code. began, start and problem say what was recorded."""
+        flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+        # The console as it is now is what comes back afterwards: ssh -tt switches it to raw mode itself
+        with console_guard(), open(self.capture, 'wb') as out:
+            proc = subprocess.Popen(self.command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    bufsize=0, creationflags=flags)
+            pump = threading.Thread(target=self.pump, args=(proc, out), name='ssh capture', daemon=True)
+            pump.start()
+            try:
+                self.session(proc)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(10)
+                pump.join(10)
+        return proc.returncode
+
+
+# A question on the firewall's CLI (a command asking to confirm) - the replay never answers one
+CLI_QUESTION = re.compile(r'\(y(?:es)? or n(?:o)?\)|\[y/n\]|\(y/n\)|continue\?\s*$', re.IGNORECASE)
+
+
+class ReplaySession(SessionRecorder):
+    """Validate Macro's SSH session: the macro's commands replayed, one at a time, by you. Keys pass to
+    ssh only until the firewall's prompt first shows (a host key question, a forced password change).
+    From then on the tool types each command on the CLI line - without pressing Enter - and the only
+    keys that count are Enter (run it) and Esc or Ctrl+C (cancel the validation); nothing else you
+    type reaches the firewall, so the session can't be used for anything but the macro. The replay
+    stops at the first surprise: a prompt that isn't operational (>), a question asked, or the prompt
+    not coming back. The capture is read afterwards, as a recording's is."""
+
+    BANNER = "Macro validation has begun - each command is typed for you: Enter runs it, Esc cancels."
+
+    def __init__(self, command, env, capture, wait, lines, reply_wait, keys=None, screen=None):
+        super().__init__(command, env, capture, wait, keys, screen)
+        self.lines, self.reply_wait = lines, reply_wait
+        # How many commands were run; cancelled with Esc; why the replay stopped early; and whether every
+        # command ran and the session was closed by the tool
+        self.submitted = 0
+        self.cancelled = False
+        self.stopped = ''
+        self.finished = False
+
+    def next_prompt(self, proc, newlines, timeout):
+        """Wait for the firewall's prompt once output has moved past newlines line ends. True if it
+        came; otherwise stopped says why (a question asked, no prompt in time, ssh ended)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                moved = self.newlines > newlines
+                last = self.tail.replace('\r', '\n').rsplit('\n', 1)[-1]
+            if moved and self.prompt.is_set():
+                return True
+            if CLI_QUESTION.search(last):
+                self.stopped = f"the firewall asked a question ({last.strip()[-60:]}) - it isn't answered"
+                return False
+            if proc.poll() is not None:
+                self.stopped = "the SSH session ended"
+                return False
+            time.sleep(0.05)
+        self.stopped = f"the firewall's prompt didn't come back within {timeout}s"
+        return False
+
+    def choice(self, proc):
+        """Enter or Esc (Ctrl+C counts as Esc), or None if ssh ended; other keys are ignored."""
+        while proc.poll() is None:
+            key = self.keys()
+            if key is None:
+                time.sleep(0.02)
+            elif key in ('\r', '\n'):
+                return '\r'
+            elif key in ('\x1b', '\x03'):
+                return '\x1b'
+        return None
+
+    def relay(self, proc):
+        while proc.poll() is None and not self.prompt.is_set():
+            key = self.keys()
+            if key is None:
+                time.sleep(0.02)
+            elif key and not self.send(proc, key):
+                return
+        with self.lock:
+            newlines = self.newlines
+        if proc.poll() is not None or not self.setup(proc):
+            return
+        for line in self.lines:
+            if not self.next_prompt(proc, newlines, 10 if self.submitted == 0 else self.reply_wait):
+                return
+            if self.mode != '>':
+                self.stopped = "the firewall isn't at an operational (>) prompt"
+                return
+            # Keys pressed while the last reply arrived don't count: each command is run only after
+            # it's been typed and you've seen it
+            while self.keys() is not None:
+                pass
+            if not self.send(proc, line):
+                self.stopped = "the SSH session ended"
+                return
+            key = self.choice(proc)
+            if key is None:
+                self.stopped = "the SSH session ended"
+                return
+            if key == '\x1b':
+                self.cancelled = True
+                self.send(proc, '\x7f' * len(line))
+                return
+            with self.lock:
+                newlines = self.newlines
+            self.prompt.clear()
+            if not self.send(proc, '\r'):
+                self.stopped = "the SSH session ended"
+                return
+            self.submitted += 1
+        if not self.next_prompt(proc, newlines, self.reply_wait):
+            return
+        with self.lock:
+            self.end = self.written
+        self.finished = True
+        self.send_line(proc, RECORD_END, timeout=5)
+        self.send(proc, 'exit\r')
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(10)
+
+
+def console_key():
+    """The next key typed on the console, as a terminal would send it; None if none is waiting, ''
+    for a special key with no terminal equivalent."""
+    import msvcrt
+    if not msvcrt.kbhit():
+        return None
+    key = msvcrt.getwch()
+    if key in ('\x00', '\xe0'):
+        return KEY_SEQUENCES.get(msvcrt.getwch(), '')
+    return key
+
+
+# The console's input and output modes from before a recording's ssh started, as (which, handle, mode):
+# put back when the recording ends (console_guard), and by the console handler if the window closes or
+# Ctrl+Break ends the tool in the middle of one
+CONSOLE_MODES = []
+CONSOLE_INPUT, CONSOLE_OUTPUT = 'input', 'output'
+
+
+def console_api():
+    """kernel32 with the console functions declared for 64-bit handles."""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    return kernel32
+
+
+@contextlib.contextmanager
+def console_guard():
+    """Note the console's modes before ssh starts and put them back when the block ends, whatever ssh or
+    the recording changed meanwhile - ssh -tt switches the console to raw mode (no line input, no echo),
+    and leaving it so would stop the tool's own prompts working. Nothing happens without a console."""
+    if os.name != 'nt' or not sys.stdin.isatty():
+        yield
+        return
+    from ctypes import byref, wintypes
+    kernel32 = console_api()
+    for which, number in ((CONSOLE_INPUT, -10), (CONSOLE_OUTPUT, -11)):
+        handle = kernel32.GetStdHandle(number)
+        mode = wintypes.DWORD()
+        if handle and kernel32.GetConsoleMode(handle, byref(mode)):
+            CONSOLE_MODES.append((which, handle, mode.value))
+    try:
+        yield
+    finally:
+        restore_console_modes()
+
+
+def console_recording_modes():
+    """Once the session is open: Ctrl+C is a key for the firewall (not a signal), and the console shows
+    the firewall's terminal sequences. console_guard puts the modes back afterwards."""
+    if not CONSOLE_MODES:
+        return
+    from ctypes import byref, wintypes
+    kernel32 = console_api()
+    for which, handle, _ in CONSOLE_MODES:
+        mode = wintypes.DWORD()
+        if kernel32.GetConsoleMode(handle, byref(mode)):
+            if which == CONSOLE_INPUT:
+                kernel32.SetConsoleMode(handle, mode.value & ~0x0001)    # ENABLE_PROCESSED_INPUT off
+            else:
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)     # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+
+
+def restore_console_modes():
+    if not CONSOLE_MODES:
+        return
+    kernel32 = console_api()
+    while CONSOLE_MODES:
+        _, handle, mode = CONSOLE_MODES.pop()
+        kernel32.SetConsoleMode(handle, mode)
+
+
+def evaluate_recorded(record, allow):
+    """(status, reason, command {'cli', 'xml'} or None) for one recorded command. Refused: anything
+    but a single operational command, a pipe, config mode, no parser line, a parser line that doesn't
+    match the XML, or a fixed rule broken. Otherwise checked against the allow list."""
+    request = record['request']
+    if looks_wrapped(request):
+        return MACRO_REFUSED, "its XML is broken across lines or padded (not raw data)", None
+    try:
+        element = ET.fromstring(request)
+    except ET.ParseError:
+        return MACRO_REFUSED, "its XML can't be read", None
+    kind = element.get('cmd')
+    if kind != 'op':
+        return MACRO_REFUSED, f"it's a configuration command (cmd=\"{kind}\") - only operational commands", None
+    if record['typed'] is None:
+        return MACRO_REFUSED, ("not a typed command - no prompt line and CLI parser line just before it "
+                               "(text in a command's output?)"), None
+    operations = element.find('operations')
+    commands = list(operations) if operations is not None else []
+    if len(commands) != 1:
+        return MACRO_REFUSED, "it isn't a single operational command", None
+    if record['mode'] == '#':
+        return MACRO_REFUSED, "it was typed in configuration mode", None
+    if record['typed'] and '|' in record['typed']:
+        return MACRO_REFUSED, ("it uses a pipe (| match ...) - the API can't apply one, so the result "
+                               "wouldn't be what you saw"), None
+    problem = hard_rule_problem(commands[0])
+    if problem:
+        return MACRO_REFUSED, problem, None
+    if not record['trace']:
+        return MACRO_REFUSED, "no CLI parser line was recorded for it (is debug cli on?)", None
+    try:
+        parsed = trace_xml(commands[0].tag, record['trace'])
+    except ValueError as e:
+        return MACRO_REFUSED, f"its CLI parser line can't be read ({e})", None
+    if element_shape(parsed) != element_shape(commands[0]):
+        return MACRO_REFUSED, "the CLI parser line and the XML don't match", None
+    clean = clean_element(commands[0])
+    command = {'cli': command_cli(clean), 'xml': command_xml(clean)}
+    status, reason = check_macro_command(command, allow)
+    return status, reason, command
+
+
+def reference_lines(response, count=3):
+    """The first lines of a recorded reply, as the firewall printed it - shown for reference."""
+    if not response:
+        return []
+    try:
+        result = ET.fromstring(response).find('result')
+    except ET.ParseError:
+        return [' '.join(response.split())[:100]]
+    rows = reply_rows(result)
+    lines = [f"{key}: {value}" if key else (value or status) for status, key, value in rows]
+    lines = [line.split('\n')[0] for line in lines]
+    return [line[:100] for line in lines[:count]] + ([f"... ({len(lines) - count} more)"] if len(lines) > count else [])
+
+
+def review_recording(text, allow, fw):
+    """Check each command in a capture or raw log, and show the result with the reply as the firewall
+    printed it (the reference, read from the capture, not the screen). Only commands that pass the
+    fixed rules and are on the allow list are kept. With fw (a recording), each is also run once on it
+    over the API, and kept only if that works; without (an imported log), nothing is sent. Returns the
+    commands to save ([{'cli', 'xml'}])."""
+    found, refused = recorded_commands(text)
+    stage('Recorded Commands')
+    if not found and not refused:
+        print("No commands were recorded. Only commands typed after 'Macro recording has begun' count, and "
+              "the log has to be recorded with debug cli on.")
+        return []
+    rows, keep, references = [], [], []
+    for number, record in enumerate(found, 1):
+        status, reason, command = evaluate_recorded(record, allow)
+        if status == MACRO_OK and fw is None:
+            result = 'Saved'
+            keep.append(command)
+        elif status == MACRO_OK:
+            try:
+                fw.op(command['xml'], fw.check_timeout)
+                result = 'Saved - checked over the API'
+                keep.append(command)
+            except (PanError, requests.RequestException) as e:
+                result = f"Not saved - failed over the API: {connection_error_text(e)}"
+        elif status == MACRO_BLOCKED:
+            result = f"Not saved - {reason} (add it there first, then record it again)"
+        else:
+            result = f"Not saved - {reason}"
+        rows.append({'#': str(number), 'Command': command['cli'] if command else (record['typed'] or '?'),
+                     'Result': result})
+        if command and command in keep:
+            references.append((number, reference_lines(record['response'])))
+    rows += [{'#': '-', 'Command': typed, 'Result': f"Not saved - the CLI refused it ({message})"}
+             for typed, message in refused]
+    print_table(rows)
+    if references:
+        print("\nRecorded replies, as the firewall printed them:")
+        for number, lines in references:
+            for i, line in enumerate(lines or ['(no reply recorded)']):
+                print(f"  {number if i == 0 else '':>3}  {line}")
+    return keep
+
+
+class SshLaunchError(Exception):
+    pass
+
+
+def ssh_target(firewalls, config, label, key_reason=None):
+    """List the firewalls, pick one, and get the username and JumpHost for an SSH session:
+    (firewall, username, JumpHost number or None, fill the password). None if nothing was picked.
+    With key_reason (why it's needed), only firewalls holding an API key can be picked."""
+    if not SSH_CLIENT.exists():
+        print(f"Windows' OpenSSH client isn't installed ({SSH_CLIENT} not found). Add 'OpenSSH Client' "
+              f"under Settings > System > Optional features, then try again.")
+        return None
+    blocker = ssh_fill_blocker(ssh_version())
+    if blocker:
+        print(f"ssh will ask for the password: {blocker}.")
+    print()
+    blocked = {fw.number: f"not authenticated - {key_reason}" for fw in firewalls
+               if key_reason and not fw.authenticated}
+    for fw in firewalls:
+        if fw.number in blocked:
+            note = f"  ({blocked[fw.number]})"
+        elif blocker:
+            note = ''
+        elif CREDENTIALS.fills(fw):
+            note = '  (password filled in)'
+        else:
+            note = f"  (you type the password - not authenticated: {fw.auth_result or 'not tried'})"
+        print(f"  {fw}{note}")
+    chosen = pick(label, {fw.number: fw for fw in firewalls if fw.number not in blocked}, blocked, single=True)
+    if not chosen:
+        return None
+    fw = chosen[0]
+    username = CREDENTIALS.username or prompt('Username', getpass.getuser())
+    jump = None
+    if config['jump_hosts'] and confirm("Use a JumpHost?"):
+        jump = pick_jump_host(config, 'JumpHost')
+        if jump is None:
+            print("No JumpHost picked - nothing started.")
+            return None
+        try:
+            jump_route(config['jump_hosts'], jump, config[JUMP_CHAINING.key])
+        except ValueError as e:
+            print(f"That JumpHost can't be used: {e}. Fix it under Settings > Application Settings > JumpHosts.")
+            return None
+    return fw, username, jump, not blocker and CREDENTIALS.fills(fw)
+
+
+@contextlib.contextmanager
+def ssh_launch(fw, username, fill, config=None, jump=None, extra=()):
+    """The ssh command line and environment for a session to fw (through JumpHost number jump if
+    given: ssh -F <the JumpHosts> -J <its Host>), with the password pipe open while the block runs.
+    SshLaunchError if the JumpHost settings can't be written."""
+    host = ssh_host(fw)
+    env = ssh_env()
+    command = [str(SSH_CLIENT), *extra, '-l', username, host]
+    with contextlib.ExitStack() as stack:
+        if jump:
+            try:
+                path = stack.enter_context(ssh_config_file(config))
+            except (OSError, ValueError) as e:
+                raise SshLaunchError(f"Could not write the JumpHost settings for ssh: {e}")
+            command = [str(SSH_CLIENT), *extra, '-F', path, '-J', config['jump_hosts'][jump]['host'],
+                       '-l', username, host]
+        if fill:
+            server = stack.enter_context(AskpassServer(CREDENTIALS.password, f"{username}@{host}"))
+            env.update({'SSH_ASKPASS': sys.executable, 'SSH_ASKPASS_REQUIRE': 'force',
+                        ASKPASS_ENV: server.env_value})
+        yield command, env
+
+
+def record_session(firewalls, config, label='Record on'):
+    """An SSH session to one firewall, recorded: the capture goes to a temporary file in TEMP, which
+    is read once the session ends and deleted. Returns (firewall, the reviewed commands to save), or
+    (None, []) if nothing was started."""
+    target = ssh_target(firewalls, config, label, key_reason="the recording is checked over the API")
+    if not target:
+        return None, []
+    fw, username, jump, fill = target
+    allow = load_allowlist()
+    print(f"\nRecording on {fw} as {username}. The tool turns the CLI pager off and debug cli on for this "
+          f"session, then says the recording has begun.")
+    print("Run the commands you want in the macro, then type exit. Only operational show commands on the allow "
+          "list will run from the macro; anything else you type still runs now, on this firewall.")
+    print("If ssh asks you to confirm a host key, check the fingerprint before answering yes.\n")
+    with temp_capture() as capture:
+        recorder = None
+        with ACTIVITY.hold():
+            try:
+                with ssh_launch(fw, username, fill, config, jump, extra=('-tt',)) as (command, env):
+                    recorder = SessionRecorder(command, env, capture,
+                                               wait=config['keygen_timeout'] + config['request_timeout'])
+                    log_only(f"Macro recording on {fw} ({ssh_host(fw)}) as {username} started")
+                    sys.stdout.flush()
+                    # Ctrl+C cancels while the session opens (SessionRecorder.session); once it's open,
+                    # Ctrl+C is a key for the firewall and never reaches this tool
+                    try:
+                        code = recorder.run()
+                    except KeyboardInterrupt:
+                        code, recorder.problem = None, "cancelled with Ctrl+C"
+            except SshLaunchError as e:
+                print(e)
+                return None, []
+            except OSError as e:
+                print(f"Could not start ssh: {e.strerror or e}")
+                return None, []
+        log_only(f"Macro recording on {fw} ended (ssh exit code {code})")
+        print(f"\nSSH session to {fw} ended.")
+        if not recorder.began:
+            print(f"Recording didn't start{': ' + recorder.problem if recorder.problem else ''}. Nothing was recorded.")
+            return fw, []
+        raw = capture.read_bytes()[recorder.start:recorder.end]
+        return fw, review_recording(source_text(raw), allow, fw)
+
+
+def ask_new_macro(commands, config, recorded, validated=None):
+    """Name, describe and save newly recorded commands as a macro - validated (validated: when and on
+    what) for a recording, not validated for an import. Returns the Macro, or None."""
+    folder = macro_folder(config)
+    print(f"\nSave the {len(commands)} command(s) as a macro in {folder} - Esc at the name discards them.")
+    while True:
+        macros = load_macros(config, quiet=True)
+
+        def parse_name(text):
+            name = ' '.join(text.split())
+            problem = macro_name_problem(name, macros, folder)
+            if problem:
+                raise ValueError(f"Not that name: {problem}.")
+            return name
+        name = edit_value('Macro name', '', '', parse_name, required=True)
+        if name is CANCEL:
+            if confirm("Discard the recorded commands?"):
+                print("Discarded - nothing saved.")
+                return None
+            continue
+        description = edit_value('Description', '', '')
+        macro = Macro(folder / macro_file_name(name),
+                      {'name': name, 'description': '' if description is CANCEL else description,
+                       'recorded': recorded, 'modified': now_text(), 'commands': commands})
+        try:
+            write_macro(macro, macro.path, validated)
+        except OSError as e:
+            print(f"Not saved: {e.strerror or e}.")
+            if isinstance(e, MacroKeyError) and not confirm("Try again?"):
+                print("Discarded - nothing saved.")
+                return None
+            continue
+        if validated:
+            print(f"Saved {name} to {macro.path} - validated, as you ran each command live.")
+        else:
+            print(f"Saved {name} to {macro.path} - not validated: it can't run until you validate it "
+                  f"(Macros > Validate Macro).")
+        log_only(f"Macro {name} saved with {len(commands)} command(s), " + ('validated' if validated else 'not validated'))
+        return macro
+
+
+def record_macro(firewalls, config):
+    """Macros option 4: record a new macro over SSH. It's saved validated: you ran each command live."""
+    stage('Record Macro (SSH)')
+    fw, commands = record_session(firewalls, config)
+    if commands:
+        ask_new_macro(commands, config, f"{now_text()} from {fw.model or 'a firewall'} "
+                                        f"(PAN-OS {fw.sw_version or 'unknown'})", validated_text(fw))
+
+
+def import_session_log(firewalls, config):
+    """Macros option 5: a macro from a raw session log recorded with debug cli on. A screen-style log
+    (lines wrapped and padded to the window) is refused. The commands get the tool's checks (fixed
+    rules, allow list) and nothing is sent anywhere; the macro is saved not validated."""
+    stage('Import Session Log')
+    print("A raw session log - the bytes as the firewall sent them (SecureCRT: Raw log), recorded with debug "
+          "cli on. A log of the screen, wrapped and padded to the window, is refused.")
+    value = edit_value('Log file', '', '', required=True)
+    if value is CANCEL:
+        return
+    path = Path(os.path.expandvars(value.strip('"')))
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        print(f"Can't read {path}: {e.strerror or e}.")
+        return
+    text = source_text(raw)
+    found = RECORDED_REQUEST.findall(text)
+    if not found:
+        print("No commands found in it - it has to be recorded with debug cli on.")
+        return
+    if any(looks_wrapped(request) for request in found):
+        print("Not imported: this isn't a raw log - the XML lines are broken, as a log of the screen's wrapped "
+              "lines is. Log raw data, or record the macro with Record Macro (SSH).")
+        return
+    commands = review_recording(text, load_allowlist(), None)
+    if commands:
+        ask_new_macro(commands, config, f"{now_text()} imported from {path.name}")
+
+
+# ---- running
+
+def flatten_xml(element, path=''):
+    """(path, value) for every value in an XML reply: 'system/sw-version', 'hw/entry[ethernet1/1]/state'."""
+    from collections import Counter
+    counts, seen = Counter(child.tag for child in element), Counter()
+    for child in element:
+        seen[child.tag] += 1
+        name = child.tag
+        if child.get('name') is not None:
+            name += f"[{child.get('name')}]"
+        elif counts[child.tag] > 1:
+            name += f"[{seen[child.tag]}]"
+        key = f"{path}/{name}" if path else name
+        if len(child):
+            yield from flatten_xml(child, key)
+        else:
+            yield key, ' '.join((child.text or '').split())
+
+
+def reply_rows(result):
+    """[(status, key, value)] for one reply: XML values by path, 'key: value' text lines as a key and a
+    value, other text as one '(text)' value; EMPTY when there's nothing (a key the firewall doesn't have)."""
+    if result is None:
+        return [(MACRO_EMPTY, '', '')]
+    if len(result):
+        return [(MACRO_OK, key, value) for key, value in flatten_xml(result)] or [(MACRO_EMPTY, '', '')]
+    text = ''.join(result.itertext()).strip()
+    if not text:
+        return [(MACRO_EMPTY, '', '')]
+    rows, other = [], []
+    for line in text.splitlines():
+        match = KEY_VALUE_LINE.match(line)
+        if match:
+            rows.append((MACRO_OK, match[1].strip(), (match[2] or '').strip()))
+        elif line.strip():
+            other.append(line.rstrip())
+    if other:
+        rows.append((MACRO_OK, '(text)', '\n'.join(other)))
+    return rows
+
+
+def run_macro_on(fw, runnable):
+    """[(command number, status, key, value)] for one firewall: each command in turn over the API."""
+    out = []
+    for position, (number, command) in enumerate(runnable):
+        try:
+            result = fw.op(command['xml'], fw.check_timeout)
+        except requests.ConnectionError as e:
+            out.append((number, FAILED, '', connection_error_text(e)))
+            out += [(later, FAILED, '', "not run - the firewall stopped answering") for later, _ in runnable[position + 1:]]
+            break
+        except (PanError, requests.RequestException) as e:
+            reason = connection_error_text(e)
+            if isinstance(e, PanError) and fw.authenticated and (e.status_code == 403 or PERMISSION_ERROR.search(reason)):
+                reason += " - the admin role needs XML API > Operational Requests permission"
+            out.append((number, FAILED, '', reason))
+            if not fw.authenticated:
+                out += [(later, FAILED, '', "not run - the session ended") for later, _ in runnable[position + 1:]]
+                break
+            continue
+        out += [(number, status, key, value) for status, key, value in reply_rows(result)]
+    return out
+
+
+def short_value(value, width=70):
+    first = value.split('\n')[0]
+    return first if len(first) <= width and '\n' not in value else first[:width - 3] + '...'
+
+
+def firewall_list(fws, limit=8):
+    return ', '.join(unit_text(fw) for fw in fws[:limit]) + (f" and {len(fws) - limit} more" if len(fws) > limit else '')
+
+
+def print_macro_summary(runnable, selected, results):
+    """Per command: the firewalls grouped by what they answered. A command with many values per reply
+    (show system info) is summed up - every value is in the CSV."""
+    for number, command in runnable:
+        print(f"\n{number}. {command['cli']}")
+        groups, keys = {}, set()
+        for fw in selected:
+            for index, status, key, value in results[fw]:
+                if index == number:
+                    if status == MACRO_OK:
+                        keys.add(key)
+                    groups.setdefault((status, key, value), [])
+                    if fw not in groups[(status, key, value)]:
+                        groups[(status, key, value)].append(fw)
+        if len(keys) > MACRO_SUMMARY_KEYS:
+            answered = [fw for fw in selected if any(i == number and s == MACRO_OK for i, s, _, _ in results[fw])]
+            print(f"  {len(answered):>4} firewall(s) answered, {len(keys)} values each - every value is in the CSV")
+            groups = {k: v for k, v in groups.items() if k[0] != MACRO_OK}
+        order = {MACRO_OK: 0, MACRO_EMPTY: 1, FAILED: 2}
+        for (status, key, value), fws in sorted(groups.items(), key=lambda g: (order.get(g[0][0], 3), -len(g[1]), g[0])):
+            if status == MACRO_OK:
+                label = f"{key}: {short_value(value)}" if key and key != '(text)' else short_value(value)
+            else:
+                label = status + (f" - {short_value(value, 160)}" if value else '')
+            print(f"  {len(fws):>4} x  {label}  [{firewall_list(fws)}]")
+
+
+def run_macro(firewalls, config):
+    """Macros option 3: one macro on the chosen firewalls at once, over the API. Only a validated
+    macro runs (its stamp matches - Record, or Validate Macro); any other is refused. Every command is
+    checked again against the fixed rules and the allow list, and if any fails, none of the macro runs.
+    The replies are grouped on screen and saved as a CSV: one row per firewall, command and value."""
+    macros = load_macros(config)
+    allow = load_allowlist()
+    stage('Run Macro')
+    chosen = choose_macros(macros, 'Run', allow, single=True)
+    if not chosen:
+        return
+    macro = chosen[0]
+    label = f"{macro.name} ({macro.path.name})"
+    stage(f"Run Macro: {macro.name}")
+    if not macro.stamped:
+        print(f"Not run: {macro.name} isn't validated. Validate it under Macros > Validate Macro - you run each "
+              f"command on a live firewall - then run it.")
+        log_only(f"Macro {label} not run - not validated")
+        return
+    problems = macro_problems(macro, allow)
+    if problems:
+        log_validation(label, problems)
+        print(f"Not run: {len(problems)} command(s) fail the tool's checks - the first, #{problems[0][0]} "
+              f"{problems[0][1]}: {short_value(problems[0][2], 160)}.")
+        print(f"What failed is in {log_pointer()}. Put the command back on the allow list, or remove it under "
+              f"Edit Macro, then try again.")
+        log_only(f"Macro {label} not run - failed the tool's checks")
+        return
+    print(f"Validated {macro.validated or ''}".rstrip() + '.')
+    print_table([{'#': str(i), 'Command': command['cli']} for i, command in enumerate(macro.commands, 1)])
+    runnable = list(enumerate(macro.commands, 1))
+    selected = select_firewalls(f"Run {macro.name} on", firewalls)
+    if not selected:
+        return
+    print(f"\nRunning {len(runnable)} command(s) on {len(selected)} firewall(s)...")
+    results = parallel(lambda fw: run_macro_on(fw, runnable), selected)
+    rows = []
+    for fw in selected:
+        if isinstance(results[fw], Exception):
+            error = results[fw]
+            results[fw] = [(number, FAILED, '', f"tool error - {type(error).__name__}: {error}") for number, _ in runnable]
+        rows += [{**ident(fw), 'Macro': macro.name, 'Command': macro.commands[number - 1]['cli'], 'Status': status,
+                  'Key': key, 'Value': value} for number, status, key, value in results[fw]]
+    print_macro_summary(runnable, selected, results)
+    failed = sum(any(s == FAILED for _, s, _, _ in results[fw]) for fw in selected)
+    print(f"\n{macro.name}: {len(runnable)} command(s) on {len(selected)} firewall(s)"
+          + (f", {failed} with a failure" if failed else '') + '.')
+    print_skipped(selected)
+    log_only(f"Macro {label} run on {len(selected)} firewall(s): {len(runnable)} command(s)")
+    write_results(f"macro {macro.name}", rows + skipped_rows(selected, 'Status'), selected)
+
+
+# ---- viewing and editing
+
+def macro_rows(macros, allow):
+    rows = []
+    for number, macro in enumerate(macros, 1):
+        failing = len(macro_problems(macro, allow))
+        rows.append({'#': str(number), 'Macro': macro.name, 'Validated': macro.validated if macro.stamped else 'NO',
+                     'Commands': str(len(macro.commands)), 'Fail checks': str(failing) if failing else '-',
+                     'Recorded': macro.recorded or '-', 'Changed': macro.modified or '-',
+                     'Description': macro.description or '-'})
+    return rows
+
+
+def choose_macros(macros, label, allow, single=False, explicit=False):
+    """List every macro and pick one, or several."""
+    if not macros:
+        print("No macros yet - record one with Record Macro (SSH), or import a raw session log.")
+        return []
+    print_table(macro_rows(macros, allow))
+    print()
+    return pick(label, dict(enumerate(macros, 1)), single=single, explicit=explicit, blank_means_all=False)
+
+
+def delete_macros(chosen):
+    """Delete macros after a confirmation. Each file is kept as <name>.yaml.bak, so a delete can be undone."""
+    print("To delete:")
+    for macro in chosen:
+        print(f"  {macro.name} - {macro.path}")
+    if not confirm(f"Delete {len(chosen)} macro(s)? Each file is kept as <file>.bak"):
+        print("Nothing deleted.")
+        return
+    for macro in chosen:
+        try:
+            os.replace(macro.path, macro.path.with_name(macro.path.name + '.bak'))
+        except OSError as e:
+            print(f"Couldn't delete {macro.name}: {e.strerror or e}")
+            continue
+        print(f"Deleted {macro.name}.")
+        log_only(f"Macro {macro.name} ({macro.path.name}) deleted")
+
+
+def view_macros(config):
+    """Macros option 1: every macro in the macro folder; pick some to delete."""
+    while True:
+        macros = load_macros(config)
+        stage('View Macros')
+        allow = load_allowlist(quiet=True)
+        print(f"Macro folder: {macro_folder(config)}. Only a validated macro runs: recorded here, or validated "
+              f"with Validate Macro (you run each command on a live firewall).")
+        if not macros:
+            print("No macros yet - record one with Record Macro (SSH), or import a raw session log.")
+            return
+        print_table(macro_rows(macros, allow))
+        choice = menu('View Macros', ['Delete Macros'])
+        if choice == '0':
+            return
+        print()
+        chosen = pick('Delete', dict(enumerate(macros, 1)), explicit=True)
+        if chosen:
+            delete_macros(chosen)
+        else:
+            print("Nothing changed.")
+
+
+def macro_value_parse(text):
+    value = text.strip()
+    if not value:
+        raise ValueError("A value can't be empty.")
+    if not MACRO_VALUE.match(value):
+        raise ValueError(f"That has a character that isn't allowed - only {MACRO_VALUE_CHARS}.")
+    if len(value) > MACRO_MAX_VALUE:
+        raise ValueError(f"A value can be up to {MACRO_MAX_VALUE} characters.")
+    return value
+
+
+class MacroEditor:
+    """Edit Macro: the command stack (remove, move, change a value, add by recording), the name and
+    description, or delete it. Changes are kept until Save Changes, which refuses while any command
+    fails the tool's checks. Keywords can't be edited - a command with different keywords is recorded
+    again - so a command's CLI and XML always stay in step.
+
+    A validated macro stays validated when nothing unrun goes into it: removing, moving, renaming, or
+    adding commands by recording (you ran those live). Changing a value puts a command in that nobody
+    has run, so the macro is saved not validated, and has to go through Validate Macro."""
+
+    def __init__(self, macro, firewalls, config):
+        self.macro, self.firewalls, self.config = macro, firewalls, config
+        self.name, self.description = macro.name, macro.description
+        # changed: its value was changed here, so nobody has run it as it is now
+        self.commands = [dict(command, changed=False) for command in macro.commands]
+        self.changed = False
+
+    def run(self):
+        while True:
+            title = (f"Edit Macro: {self.name}" + ('' if self.macro.stamped else ' - not validated')
+                     + (' - not saved' if self.changed else ''))
+            choice = menu(title, [f"Commands ({len(self.commands)})", 'Name and Description', 'Delete Macro',
+                                  'Save Changes' if self.changed else None])
+            if choice == '1':
+                self.commands_menu()
+            elif choice == '2':
+                self.rename()
+            elif choice == '3':
+                if self.changed:
+                    print("Save Changes, or leave without saving, first.")
+                    continue
+                delete_macros([self.macro])
+                return
+            elif choice == '4':
+                if self.save():
+                    return
+            else:
+                if self.changed and not confirm("Leave without saving? The changes are lost"):
+                    continue
+                return
+
+    def command_rows(self, allow):
+        rows = []
+        for number, command in enumerate(self.commands, 1):
+            status, reason = check_macro_command(command, allow)
+            state = 'Passes the checks' if status == MACRO_OK else f"{status} - {reason}"
+            if command['changed']:
+                state += ' (value changed - the macro needs validating once saved)'
+            rows.append({'#': str(number), 'Command': command['cli'], 'Status': state})
+        return rows
+
+    def commands_menu(self):
+        while True:
+            allow = load_allowlist(quiet=True)
+            stage(f"Commands: {self.name}")
+            if self.commands:
+                print_table(self.command_rows(allow))
+            else:
+                print("No commands - add some by recording.")
+            choice = menu('Commands', ['Remove Commands' if self.commands else None,
+                                       'Move a Command' if len(self.commands) > 1 else None,
+                                       'Change a Value' if self.commands else None,
+                                       'Add Commands by Recording (SSH)'])
+            if choice == '0':
+                return
+            numbered = dict(enumerate(self.commands, 1))
+            if choice == '1':
+                gone = pick('Remove', numbered, explicit=True)
+                if gone:
+                    self.commands = [c for c in self.commands if not any(c is g for g in gone)]
+                    self.changed = True
+                    print(f"Removed {len(gone)} command(s).")
+            elif choice == '2':
+                self.move(numbered)
+            elif choice == '3':
+                self.change_value(numbered)
+            else:
+                fw, added = record_session(self.firewalls, self.config)
+                if added:
+                    self.commands += [dict(command, changed=False) for command in added]
+                    self.changed = True
+                    print(f"\nAdded {len(added)} command(s) at the end - Move a Command puts them elsewhere.")
+
+    def move(self, numbered):
+        chosen = pick('Move', numbered, single=True)
+        if not chosen:
+            return
+        setting = Setting('position', 'number', 1, '', 1, len(self.commands))
+        position = edit_value(f"New position (1-{len(self.commands)})", 1, 1, setting.parse)
+        if position is CANCEL:
+            return
+        command = chosen[0]
+        rest = [c for c in self.commands if c is not command]
+        rest.insert(position - 1, command)
+        if rest != self.commands:
+            self.commands = rest
+            self.changed = True
+            print(f"Moved to #{position}.")
+
+    def change_value(self, numbered):
+        chosen = pick('Change a value in', numbered, single=True)
+        if not chosen:
+            return
+        command = chosen[0]
+        status, reason = check_macro_command(command, load_allowlist(quiet=True))
+        if status != MACRO_OK:
+            # Its XML has to be readable and in the plain form for a value to be changed safely
+            print(f"Only a command that passes the checks can be changed - this one is {status} ({reason}). "
+                  + ("Add it to the allow list first, or record" if status == MACRO_BLOCKED else "Remove it, or record")
+                  + " the command you want.")
+            return
+        element = ET.fromstring(command['xml'])
+        values = [item for item in element.iter() if (item.text or '').strip()]
+        if not values:
+            print("This command has no values to change. Its keywords can't be edited - record the command "
+                  "you want instead, and remove this one.")
+            return
+        print()
+        for number, item in enumerate(values, 1):
+            print(f"  {number} - {item.tag}: {item.text.strip()}")
+        which = pick('Value', dict(enumerate(values, 1)), single=True)
+        if not which:
+            return
+        item = which[0]
+        current = item.text.strip()
+        new = edit_value(item.tag, current, current, macro_value_parse)
+        if new is CANCEL or new == current:
+            print("No change.")
+            return
+        item.text = new
+        command['xml'] = command_xml(element)
+        command['cli'] = command_cli(element)
+        command['changed'] = True
+        self.changed = True
+        print(f"Changed: {command['cli']} - once saved, the macro has to be validated (Validate Macro) before it runs.")
+
+    def rename(self):
+        macros = load_macros(self.config)
+        folder = self.macro.path.parent
+
+        def parse_name(text):
+            name = ' '.join(text.split())
+            problem = macro_name_problem(name, macros, folder, keep=next((m for m in macros if m.path == self.macro.path), None))
+            if problem:
+                raise ValueError(f"Not that name: {problem}.")
+            return name
+        print(EDIT_HINT)
+        name = edit_value('Macro name', self.name, self.name, parse_name, required=True)
+        if name is CANCEL:
+            return
+        description = edit_value('Description', self.description, self.description)
+        if description is CANCEL:
+            description = self.description
+        if (name, description) != (self.name, self.description):
+            self.name, self.description = name, description
+            self.changed = True
+
+    def save(self):
+        allow = load_allowlist(quiet=True)
+        if not self.commands:
+            print("Not saved: a macro needs at least one command.")
+            return False
+        updated = Macro(self.macro.path, {'commands': self.commands})
+        failing = [str(number) for number, _, _ in macro_problems(updated, allow)]
+        if failing:
+            print(f"Not saved: command(s) {', '.join(failing)} fail the tool's checks - remove them, or add the "
+                  f"command to the allow list (Macros > Settings), first.")
+            return False
+        value_changed = any(c['changed'] for c in self.commands)
+        # Validated stays validated only if the macro was, and nothing unrun went into it
+        validated = self.macro.validated if self.macro.stamped and not value_changed else None
+        old = self.macro.path
+        path = old if self.name == self.macro.name else old.with_name(macro_file_name(self.name))
+        updated = Macro(path, {'name': self.name, 'description': self.description,
+                               'recorded': self.macro.recorded, 'modified': now_text(),
+                               'commands': [{'cli': c['cli'], 'xml': c['xml']} for c in self.commands]})
+        try:
+            write_macro(updated, path, validated)
+            if path != old and old.exists():
+                os.replace(old, old.with_name(old.name + '.bak'))
+        except OSError as e:
+            print(f"Not saved: {e.strerror or e}.")
+            return False
+        if validated:
+            print(f"Saved {self.name} to {path} - still validated.")
+        else:
+            print(f"Saved {self.name} to {path} - not validated" + (" (a value changed)" if value_changed else '')
+                  + ": it can't run until you validate it (Macros > Validate Macro).")
+        log_only(f"Macro {self.name} ({path.name}) saved: {len(self.commands)} command(s), "
+                 + ('validated' if validated else 'not validated'))
+        self.macro, self.changed = updated, False
+        for command in self.commands:
+            command['changed'] = False
+        return True
+
+
+def reply_problem(response):
+    """Why a recorded reply isn't a successful one, or None."""
+    if not response:
+        return "no reply was recorded for it"
+    try:
+        element = ET.fromstring(response)
+    except ET.ParseError:
+        return "its reply can't be read"
+    if element.get('status') != 'success':
+        message = ' '.join(''.join(element.itertext()).split())
+        return f"the firewall answered with an error ({short_value(message, 120) or element.get('status')})"
+    return None
+
+
+def replay_results(macro, text, allow, session):
+    """Compare a replay's capture with the macro: ([table rows], [(number, cli, why)] problems,
+    [(number, reference lines)]). Each command run has to show, in order, as typed at an operational
+    prompt, with its parser line and XML passing every check, the XML exactly the macro's, and a
+    successful reply. A command not run (the replay stopped) is a problem too."""
+    found, refused = recorded_commands(text)
+    rows, problems, references = [], [], []
+    for number, command in enumerate(macro.commands, 1):
+        why = None
+        if number > session.submitted:
+            why = f"not run - {session.stopped or 'the replay stopped'}"
+        elif number > len(found):
+            why = "no XML request was recorded for it" + (f" - the CLI said: {refused[0][1]}" if refused else '')
+        else:
+            record = found[number - 1]
+            status, reason, recorded = evaluate_recorded(record, allow)
+            if status != MACRO_OK:
+                why = reason
+            elif record['typed'] != command['cli']:
+                why = f"the firewall echoed '{record['typed']}', not the command typed"
+            elif recorded != command:
+                why = f"the firewall's XML for it ({recorded['xml']}) isn't the macro's XML ({command['xml']})"
+            else:
+                why = reply_problem(record['response'])
+            references.append((number, reference_lines(record['response'])))
+        if why:
+            problems.append((number, command['cli'], why))
+        rows.append({'#': str(number), 'Command': command['cli'],
+                     'Result': f"FAILED - {why}" if why else "Matches - the firewall sent the macro's XML"})
+    if len(found) > session.submitted:
+        problems.append(('', '', f"{len(found) - session.submitted} more request(s) were recorded than commands run"))
+    for typed, message in refused:
+        problems.append(('', typed, f"the CLI refused it ({message})"))
+    return rows, problems, references
+
+
+def validate_macro(firewalls, config):
+    """Macros option 6: validate one macro. The tool's checks come first (fixed rules, allow list).
+    Then you run every command, one at a time, on a live firewall over SSH (ReplaySession): the tool
+    types each one, you press Enter and see its reply. Each has to match the macro exactly; once all do,
+    and you confirm, the macro is stamped validated. A failure is logged, and takes away an earlier
+    validation."""
+    macros = load_macros(config)
+    allow = load_allowlist()
+    stage('Validate Macro')
+    chosen = choose_macros(macros, 'Validate', allow, single=True)
+    if not chosen:
+        return
+    macro = chosen[0]
+    label = f"{macro.name} ({macro.path.name})"
+    stage(f"Validate Macro: {macro.name}")
+    problems = macro_problems(macro, allow)
+    if problems:
+        number, cli, why = problems[0]
+        log_validation(label, problems)
+        print(f"Not validated: {len(problems)} command(s) fail the tool's checks - the first, #{number} {cli}: {why}.")
+        print(f"What failed is in {log_pointer()}. Remove them under Edit Macro, or add the command to the allow "
+              f"list (Macros > Settings), then validate again.")
+        return
+    try:
+        macro_key()
+    except MacroKeyError as e:
+        print(f"Not validated: {e}.")
+        return
+    print(f"{len(macro.commands)} command(s). On the firewall you pick, the tool types each one for you: press "
+          f"Enter to run it and check its reply, or Esc to cancel. Nothing else you type is sent.")
+    target = ssh_target(firewalls, config, 'Validate on')
+    if not target:
+        return
+    fw, username, jump, fill = target
+    with temp_capture() as capture:
+        session, code = None, None
+        with ACTIVITY.hold():
+            try:
+                with ssh_launch(fw, username, fill, config, jump, extra=('-tt',)) as (command, env):
+                    session = ReplaySession(command, env, capture,
+                                            wait=config['keygen_timeout'] + config['request_timeout'],
+                                            lines=[c['cli'] for c in macro.commands],
+                                            reply_wait=config['check_timeout'])
+                    log_only(f"Macro validation of {label} on {fw} ({ssh_host(fw)}) as {username} started")
+                    sys.stdout.flush()
+                    try:
+                        code = session.run()
+                    except KeyboardInterrupt:
+                        session.problem = "cancelled with Ctrl+C"
+            except SshLaunchError as e:
+                print(e)
+                return
+            except OSError as e:
+                print(f"Could not start ssh: {e.strerror or e}")
+                return
+        log_only(f"Macro validation session on {fw} ended (ssh exit code {code})")
+        print(f"\nSSH session to {fw} ended.")
+        if not session.began:
+            print(f"Validation didn't start{': ' + session.problem if session.problem else ''}. Nothing changed.")
+            return
+        if session.cancelled:
+            print("Validation cancelled - nothing changed.")
+            log_only(f"Macro validation of {label} cancelled")
+            return
+        text = source_text(capture.read_bytes()[session.start:session.end])
+    rows, problems, references = replay_results(macro, text, allow, session)
+    stage(f"Validation: {macro.name}")
+    print_table(rows)
+    if references:
+        print("\nReplies, as the firewall printed them:")
+        for number, lines in references:
+            for i, line in enumerate(lines or ['(no reply recorded)']):
+                print(f"  {number if i == 0 else '':>3}  {line}")
+    if problems:
+        log_validation(label, problems)
+        print(f"\nNot validated: {len(problems)} problem(s). What failed is in {log_pointer()}.")
+        if macro.stamped:
+            try:
+                write_macro(macro, macro.path, None)
+                print("Its earlier validation is taken away - it can't run until it's validated again.")
+                log_only(f"Macro {label}: earlier validation taken away")
+            except OSError as e:
+                print(f"Its earlier validation couldn't be taken away ({e.strerror or e}) - delete or fix the file.")
+        return
+    print()
+    if not confirm(f"Every command matched. You've seen each reply - stamp {macro.name} as validated"):
+        print("Not stamped - nothing changed.")
+        log_only(f"Macro validation of {label}: all matched, not stamped")
+        return
+    try:
+        write_macro(macro, macro.path, validated_text(fw))
+    except OSError as e:
+        print(f"Not stamped: {e.strerror or e}.")
+        return
+    print(f"Validated: {macro.name} can run.")
+    log_only(f"Macro {label} validated on {fw}: {macro.validated}")
+
+
+def edit_macro(firewalls, config):
+    """Macros option 2: pick one macro from all of them and edit it."""
+    macros = load_macros(config)
+    stage('Edit Macro')
+    chosen = choose_macros(macros, 'Edit', load_allowlist(quiet=True), single=True)
+    if chosen:
+        MacroEditor(chosen[0], firewalls, config).run()
+
+
+# ---- settings
+
+def allow_list_menu():
+    """Macros > Settings > Allow List: the commands macros may run. Each change is saved straight away,
+    with the copy before it kept as macro_allowlist.yaml.bak (Revert Allow List)."""
+    while True:
+        stage('Allow List')
+        try:
+            items = allowlist_items()
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as e:
+            print(f"Can't read {ALLOWLIST_PATH}: {getattr(e, 'strerror', None) or e}. Fix it by hand, or revert it.")
+            items = None
+        print(f"{ALLOWLIST_PATH}\nA macro command runs only if it starts with one of these. Each change is saved "
+              f"straight away; the copy before it is {backup_of(ALLOWLIST_PATH).name}.")
+        if items:
+            print_table([{'#': str(n), 'Command': item['command'] or '(empty)', 'Note': item['note'] or '-',
+                          'Problem': allow_entry_problem(item['command']) or '-'} for n, item in enumerate(items, 1)])
+        elif items is not None:
+            print("The allow list is empty - no macro command will run.")
+        choice = menu('Allow List', ['Add a Command' if items is not None else None,
+                                     'Remove Commands' if items else None, 'Revert Allow List'])
+        if choice == '0':
+            return
+        if choice == '1':
+            def parse_entry(text):
+                command = ' '.join(text.split())
+                problem = allow_entry_problem(command)
+                if problem:
+                    raise ValueError(f"Not allowed: {problem}.")
+                if any(item['command'] == command for item in items):
+                    raise ValueError("That's already in the list.")
+                return command
+            print("The first words of the commands to allow, as you'd type them, e.g. show system state")
+            command = edit_value('Command', '', '', parse_entry, required=True)
+            if command is CANCEL:
+                continue
+            note = edit_value('Note (what it shows)', '', '')
+            if confirm(f"Allow macros to run '{command}' commands"):
+                new = items + [{'command': command, 'note': '' if note is CANCEL else note}]
+                if save_settings({}, {'allowed': new}, ALLOWLIST_PATH):
+                    print(f"Added: {command}")
+                    log_only(f"Macro allow list: added {command}")
+            else:
+                print("Nothing changed.")
+        elif choice == '2':
+            gone = pick('Remove', dict(enumerate(items, 1)), explicit=True)
+            if gone and confirm(f"Remove {len(gone)} command(s) from the allow list? Macros using them stop running"):
+                new = [item for item in items if not any(item is g for g in gone)]
+                if save_settings({}, {'allowed': new}, ALLOWLIST_PATH):
+                    print(f"Removed {len(gone)} command(s).")
+                    log_only(f"Macro allow list: removed {', '.join(g['command'] for g in gone)}")
+            else:
+                print("Nothing changed.")
+        else:
+            revert_settings({}, ALLOWLIST_PATH)
+
+
+def macro_settings(config):
+    """Macros option 7: the allow list, and where macros are kept (saved in config.yml)."""
+    setting = SETTINGS['macro_folder']
+    while True:
+        allow = load_allowlist(quiet=True)
+        choice = menu('Macro Settings', [f"Allow List ({len(allow)} command(s))",
+                                         f"{setting.key} [{setting.show(config.get(setting.key))}]"])
+        if choice == '1':
+            allow_list_menu()
+        elif choice == '2':
+            edit_setting(config, setting)
+        else:
+            return
+
+
+def macros_menu(firewalls, config):
+    """Palo Firewall Management option 9."""
+    while True:
+        choice = menu('Macros', ['View Macros', 'Edit Macro', 'Run Macro', 'Record Macro (SSH)',
+                                 'Import Session Log', 'Validate Macro', 'Settings'])
+        if choice == '1':
+            view_macros(config)
+        elif choice == '2':
+            edit_macro(firewalls, config)
+        elif choice == '3':
+            run_macro(firewalls, config)
+        elif choice == '4':
+            record_macro(firewalls, config)
+        elif choice == '5':
+            import_session_log(firewalls, config)
+        elif choice == '6':
+            validate_macro(firewalls, config)
+        elif choice == '7':
+            macro_settings(config)
+        else:
+            return
 
 
 MANAGEMENT_MENU = 'Palo Firewall Management'
@@ -5831,6 +7788,7 @@ def command_list(firewalls, config, keepalive=None):
             'Search Logs',
             'Run Health Check',
             'Connect via SSH',
+            'Macros',
             f"Retry Authentication ({pending} firewall(s) not authenticated)" if pending else None,
         ], zero='Main Menu')
         if choice in ('1', '2'):
@@ -5850,6 +7808,8 @@ def command_list(firewalls, config, keepalive=None):
         elif choice == '8':
             connect_ssh(firewalls, config)
         elif choice == '9':
+            macros_menu(firewalls, config)
+        elif choice == '10':
             retry_authentication(firewalls, config)
         else:
             return
@@ -6014,8 +7974,15 @@ def watch_console_close():
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
     def handler(event):
+        # A recording in progress changed the console's modes; give the console back as it was
+        if event == 1 or event in close_events:
+            with contextlib.suppress(BaseException):
+                restore_console_modes()
         if event not in close_events:
             return False  # Ctrl+C and Ctrl+Break: Python's own handler (KeyboardInterrupt)
+        # Temporary files first: it's quick, and the logouts can use most of the time Windows allows
+        with contextlib.suppress(BaseException):
+            cleanup_temp_files()
         try:
             disconnect('window closed', CLOSE_LOGOUT_TIMEOUT, CLOSE_LOCK_WAIT, quiet=True)
         except BaseException:
@@ -6323,7 +8290,7 @@ def revert_settings(config, path=None):
     path = path or CONFIG_PATH
     backup = backup_of(path)
     app = path == CONFIG_PATH
-    stage('Revert Settings' if app else 'Revert Thresholds')
+    stage('Revert Settings' if app else 'Revert Thresholds' if path == HEALTH_PATH else 'Revert Allow List')
     if not backup.exists():
         print(f"There's no previous copy yet - {backup.name} is saved the first time a setting changes.")
         return
@@ -6346,6 +8313,13 @@ def revert_settings(config, path=None):
             before, after = read_jump_hosts(current.get(key), quiet=True), read_jump_hosts(backup_values.get(key), quiet=True)
             print(f"  jump_hosts: {len(before)} JumpHost(s) -> {len(after)}, "
                   f"#{', #'.join(str(n) for n in sorted(set(before) | set(after)) if before.get(n) != after.get(n))} differ")
+        elif key == 'allowed':
+            def commands(entries):
+                return [str(e.get('command') if isinstance(e, dict) else e) for e in entries or []]
+            now, then = commands(current.get(key)), commands(backup_values.get(key))
+            print(f"  allowed: {len(now)} command(s) -> {len(then)}"
+                  + (f"; back: {', '.join(c for c in then if c not in now)}" if set(then) - set(now) else '')
+                  + (f"; gone: {', '.join(c for c in now if c not in then)}" if set(now) - set(then) else ''))
         else:
             print(f"  {key}: [{config_text(current.get(key))}] -> [{config_text(backup_values.get(key))}]")
     if not confirm(f"Revert? The current {path.name} becomes {backup.name}, so this can be undone the same way"):
@@ -6360,6 +8334,9 @@ def revert_settings(config, path=None):
         os.replace(temp_backup, backup)
     except OSError as e:
         print(f"Couldn't revert: {e.strerror} - check {path.name} and {backup.name}.")
+        return
+    if path == ALLOWLIST_PATH:
+        print("Reverted - the allow list above is used from the next macro run.")
         return
     reloaded = load_config() if app else load_health_checks()
     config.clear()
@@ -6885,6 +8862,7 @@ def main():
                 ask("\nPress Enter to close this window.")
             return 1
         LOG = start_log(config)
+        purge_stale_temp()
         if config['verify_ssl'] is False:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             print(f"verify_ssl is false - certificates aren't checked against a CA. Each firewall's is trusted the "
@@ -6945,6 +8923,7 @@ def main():
             disconnect('exit')
         except BaseException:
             log_only(f"Disconnect at exit stopped: {traceback.format_exc()}")
+        cleanup_temp_files()
         if LOG:
             LOG.close()
             LOG = None
